@@ -17,15 +17,15 @@ class BattleEmbeddingModule(torch.nn.Module):
         super().__init__()
         self.player_embedding = torch.nn.Linear(9, player_embedding_shape, bias=False)
         self.player_info_embedding = torch.nn.Linear(8, player_info_embedding_shape, bias=False)
-        self.status_embedding = torch.nn.Linear(86, status_embedding_shape, bias=False)
+        self.status_embedding = torch.nn.Linear(3+86, status_embedding_shape, bias=False)
         self.card_embedding = torch.nn.Linear(370*2, card_embedding_shape, bias=False)
         self.relics_embedding = torch.nn.Linear(180, relics_embedding_shape, bias=False)
         self.potions_embedding = torch.nn.Linear(43, potions_embedding_shape, bias=False)
         self.monster_embedding = torch.nn.Linear(101, monster_embedding_shape, bias=False)
         self.embedding_models = torch.nn.ModuleList([
             self.player_embedding,
-            self.status_embedding,
             self.player_info_embedding,
+            self.status_embedding,
             self.card_embedding,
             self.card_embedding,
             self.card_embedding,
@@ -52,7 +52,7 @@ class BattleEmbeddingModule(torch.nn.Module):
 
     def forward(self, battle: torch.Tensor):
         inputs = battle.split_with_sizes(
-            [9, 86, 8, 370*2, 370*2, 370*2, 370*2, 370*2, 370*2, 370*2, 370*2, 370*2, 370*2, 370*2, 370*2, 370*2, 43, 180, 101, 101, 101, 101, 101], dim=-1)
+            [9, 8, 3+86, 370*2, 370*2, 370*2, 370*2, 370*2, 370*2, 370*2, 370*2, 370*2, 370*2, 370*2, 370*2, 370*2, 43, 180, 101, 101, 101, 101, 101], dim=-1)
         return torch.cat([self.embedding_models[i](inputs[i]) for i in range(len(inputs))], dim=-1)
 
 

@@ -1,6 +1,4 @@
-import importlib
 from setuptools import setup, find_packages
-import os
 
 setup(
     name="stsrl",

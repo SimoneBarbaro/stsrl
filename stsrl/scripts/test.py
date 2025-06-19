@@ -17,7 +17,7 @@ dir_path = os.path.dirname(os.path.realpath(__file__))
 
 
 def main():
-    with open(os.path.join(dir_path, "resources", "test-save.json")) as f:
+    with open(os.path.join(dir_path, "../../resources", "test-save.json")) as f:
         game_string = f.read()
     game_state = json.loads(game_string)
     print(game_state)
