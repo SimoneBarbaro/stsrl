@@ -1,9 +1,9 @@
 @echo off
-cd sts_lightspeed || exit /b
-cmake -G Ninja -S%cd% -B%cd%\build || exit /b
-cd build || exit /b
-ninja || exit /b
-move /y slaythespire* ..\..\stsrl || exit /b
+cd sts_lightspeed
+cmake -G Ninja -S%cd% -B%cd%\build
+cd build
+ninja
+move /y slaythespire* ..\..\stsrl
 cd ..
 cd ..
 pip install --force-reinstall .
