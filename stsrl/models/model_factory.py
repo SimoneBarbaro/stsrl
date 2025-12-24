@@ -1,3 +1,4 @@
+"""Here goes factory functions to build torch models for training"""
 from stsrl.models.sts_mlp import SimpleMlpModule
 
 

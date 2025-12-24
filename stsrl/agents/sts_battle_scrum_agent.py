@@ -1,3 +1,4 @@
+"""Agent to convert a battle scrum searcher into actions processable by the Communicator mod"""
 from stsrl.agents.base_sts_agent import BaseAgent
 from stsrl.controller.game_manager import GameManager
 import stsrl.slaythespire as sts

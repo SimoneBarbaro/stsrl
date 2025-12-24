@@ -1,3 +1,4 @@
+"""Python implementation of battle scrum searcher. A basic monte carlo tree search based on heauristics and that does not take into account chance nodes"""
 import random
 import math
 import stsrl.slaythespire as sts

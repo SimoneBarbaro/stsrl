@@ -1,3 +1,4 @@
+"""Agent to record battles on the comunicator mod into a file"""
 import logging
 
 from spirecomm.ai.agent import SimpleAgent

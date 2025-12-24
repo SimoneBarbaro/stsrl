@@ -1,3 +1,4 @@
+"""Agent to convert a cpp battle scrum searcher into actions processable by the Communicator mod"""
 from stsrl.agents.base_sts_agent import BaseAgent
 from stsrl.controller.game_manager import GameManager
 from stsrl.mcts.battle_scrum import BattleScumSearcher2

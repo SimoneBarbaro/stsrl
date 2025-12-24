@@ -1,3 +1,5 @@
+"""Torch models for encoding a game state into a dense embedding"""
+# TODO we should export the vector dimensions from the cpp library and use those here instead of hardcoded number for bettere mantainability
 import torch
 import torch.nn
 from ray.rllib.core.models.base import Encoder, ENCODER_OUT

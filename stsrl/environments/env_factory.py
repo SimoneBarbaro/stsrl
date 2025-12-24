@@ -1,3 +1,4 @@
+"""factory methods to transform base gym env into envs compatible for the training libraries"""
 import torch
 import gymnasium as gym
 from torchrl.envs import GymWrapper, TransformedEnv, Compose, StepCounter, DTypeCastTransform, RewardSum

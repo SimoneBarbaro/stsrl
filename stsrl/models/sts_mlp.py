@@ -1,3 +1,4 @@
+"""pytorch model with battle MLP and game MLP, can forward both on the battle or game state based on inputs. Also can decompose into the two torch models for trainin separately"""
 import torch
 from torch import nn
 

@@ -170,7 +170,7 @@ class StsBattleFromSavesEnvironment(StsBattleEnvironment):
         logger.debug("Game context Reset -> %s", str(self.gc))
         logger.debug("Battle context Reset -> %s", str(self.bc))
 
-        # TODO a bit of randomization of the deck/relics here?
+        # TODO add a bit of randomization of the deck/relics here for data augmentation?
 
         observation = self._get_obs()
         info = self._get_info()
