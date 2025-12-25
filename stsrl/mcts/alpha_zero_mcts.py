@@ -1,232 +1,508 @@
-"""In here we will develop a Open-Loop Stochastic UCT + Progressive Widening + Value Network (AlphaZero-style MCTS)
-For now this will be meant to function only for the battle env (like the battle scrum environment)
-2. Tree search pseudocode (open-loop, stochastic UCT, progressive widening, NN-guided)
-I'll describe an AlphaZero-style PUCT with chance nodes and progressive widening, in open-loop form. For open-loop, nodes store action histories rather than full states; you use the simulator to re-rollout from root each simulation.
-
-2.1. High-level MCTS_SEARCH API
-function MCTS_SEARCH(root_state, num_simulations, network f_θ):
-    root = NEW_NODE()
-    root.state = root_state
-    root.is_chance = false
-    root.parent_action = None
-    INITIALIZE_NODE(root, f_θ)
-
-    for sim in 1..num_simulations:
-        sim_env = simulator.clone(root_state)
-        SEARCH_FROM(root, sim_env, f_θ)
-
-    # action selection at root: typically proportional to visit counts
-    π = zeros(num_actions)
-    for a in root.legal_actions:
-        π[a] = root.N[a]
-    π = normalize(π)
-
-    return π, root
-2.2. Node initialization with NN priors
-function INITIALIZE_NODE(node, f_θ):
-    if node.is_chance:
-        # no policy/value from network at chance nodes
-        node.P = None
-        node.V = None
-    else:
-        (p, v) = f_θ(node.state_vector)  # your vector state
-        node.P = p                      # prior over actions (masked later)
-        node.V = v
-    node.N = dict()  # N[a] = 0
-    node.W = dict()  # W[a] = 0
-    node.Q = dict()  # Q[a] = 0
-    node.children = dict()  # children[a] = child_node
-2.3. Selection: PUCT for decision nodes, expectation for chance nodes
-PUCT (AlphaZero style)
-function SELECT_ACTION_PUCT(node, c_puct):
-    total_N = sum(node.N[b] for b in node.legal_actions) + 1e-8
-    best_score = -∞
-    best_action = None
-
-    for a in node.legal_actions:
-        Q = node.Q.get(a, 0.0)
-        P = node.P[a]  # assume masked for illegal moves
-        N_a = node.N.get(a, 0)
-        U = c_puct * P * sqrt(total_N) / (1 + N_a)
-        score = Q + U
-        if score > best_score:
-            best_score = score
-            best_action = a
-
-    return best_action
-At chance nodes, you don't choose an action; you sample an outcome from the simulator's RNG according to the environment's stochastic transition. The tree can either:
-
-Treat chance nodes as single nodes with aggregated expectations (no branching), or
-
-Create child nodes per possible outcome (only if outcome space is small).
-
-For Slay the Spire (large outcome space due to draws), you typically:
-
-Sample one outcome per simulation, and back up the outcome value, effectively Monte-Carlo estimating the expectation.
-
-So the selection for chance nodes is simply: “sample from simulator”.
-
-2.4. Progressive widening
-You don't expand all children immediately
-to allow new actions to be added as visits grow.
-function SHOULD_EXPAND(node, k_pw, alpha_pw):
-    max_children = k_pw * (node.total_visits ^ alpha_pw)
-    return |node.children| < max_children
-2.5. The recursive search
-function SEARCH_FROM(node, sim_env, f_θ):
-
-    # 1. Check if terminal
-    if sim_env.is_terminal():
-        reward = sim_env.terminal_reward()  # from perspective of root player
-        return reward
-
-    # 2. Decision node
-    if not node.is_chance:
-
-        node.total_visits += 1
-
-        # If node has not been expanded yet, expand using NN
-        if node.P is None:
-            # node.state_vector must be derived from sim_env
-            node.state_vector = extract_state_vector(sim_env)
-            INITIALIZE_NODE(node, f_θ)
-            # Leaf value used for backup
-            leaf_value = node.V
-            return leaf_value
-
-        # Progressive widening: can we add a new child action?
-        if SHOULD_EXPAND(node, k_pw, alpha_pw):
-            unexpanded_actions = [a for a in sim_env.legal_actions()
-                                  if a not in node.children]
-            if unexpanded_actions is not empty:
-                # Sample an action from prior P over unexpanded ones
-                a = SAMPLE_FROM_PRIOR(unexpanded_actions, node.P)
-                # Apply it in simulation
-                sim_env.step(a)
-                # After our action, random events may immediately happen;
-                # model this as chance node
-                chance_node = NEW_NODE()
-                chance_node.is_chance = true
-                chance_node.parent_action = a
-                chance_node.total_visits = 0
-                node.children[a] = chance_node
-                # Recurse from chance node
-                v = SEARCH_FROM(chance_node, sim_env, f_θ)
-                BACKUP(node, a, v)
-                return v
-
-        # Otherwise, select an already expanded child via PUCT
-        a = SELECT_ACTION_PUCT(node, c_puct)
-        sim_env.step(a)
-        child = node.children[a]
-        v = SEARCH_FROM(child, sim_env, f_θ)
-        BACKUP(node, a, v)
-        return v
-
-    # 3. Chance node
-    else:
-        node.total_visits += 1
-
-        # Sample one stochastic outcome by stepping the simulator
-        # (e.g., draw cards, enemy decides intent, random effects)
-        sim_env.apply_stochastic_transition()  # wrapped in your env
-
-        # Now we are back at a decision node (our turn, or enemy turn
-        # depending on your turn-based structure). You may create
-        # a single child node here.
-        if node.child is None:
-            child = NEW_NODE()
-            child.is_chance = false
-            node.child = child
-        else:
-            child = node.child
-
-        v = SEARCH_FROM(child, sim_env, f_θ)
-        # For chance nodes, you just propagate v upward;
-        # no action-specific statistics.
-        return v
-2.6. Backup
-function BACKUP(node, a, v):
-    # For decision nodes: standard edge statistics
-    node.N[a] = node.N.get(a, 0) + 1
-    node.W[a] = node.W.get(a, 0.0) + v
-    node.Q[a] = node.W[a] / node.N[a]
-
-    # Continue to parent if you maintain parent pointers, or
-    # simply let recursion return v and handle backups on unwinding.
-3. AlphaZero-style training loop pseudocode
-for iteration in 1..NUM_ITERATIONS:
-
-    # 1. Self-play data generation
-    replay_buffer = []
-    for episode in 1..EPISODES_PER_ITER:
-        trajectory = RUN_EPISODE_WITH_MCTS(f_θ)
-        replay_buffer.extend(trajectory)
-
-    # 2. Train network on collected data
-    for update in 1..UPDATES_PER_ITER:
-        batch = SAMPLE_MINIBATCH(replay_buffer, BATCH_SIZE)
-        loss = TRAIN_STEP(f_θ, batch)  # policy + value loss + reg
-
-    # 3. Optional: evaluate current f_θ against previous versions
-    #    or evaluate win rate on held-out seeds / elites.
-3.2. Running one episode with MCTS
-function RUN_EPISODE_WITH_MCTS(f_θ):
-
-    env = simulator.new_episode(random_seed())
-    trajectory = []  # list of (state_vector, π, reward_to_go_placeholder)
-
-    while not env.is_terminal():
-
-        s_vec = extract_state_vector(env)
-
-        # Run MCTS from this state
-        π, root = MCTS_SEARCH(env.current_state(), NUM_SIMULATIONS, f_θ)
-
-        # Store training target (state, improved policy)
-        trajectory.append((s_vec, π, None))
-
-        # Sample action from π (with temperature τ)
-        a = SAMPLE_FROM_POLICY(π, temperature=τ)
-        env.step(a)
-
-        # Here environment plus RNG will handle chance events
-
-    # Episode finished, get final return
-    G = env.episode_return()  # scalar reward from root perspective
-
-    # Fill in value targets
-    for i in 0..len(trajectory)-1:
-        (s_vec, π, _) = trajectory[i]
-        # For single-agent episodic tasks, can simply use constant G
-        trajectory[i] = (s_vec, π, G)
-
-    return trajectory
-
-3.3. Training step
-function TRAIN_STEP(f_θ, batch):
-
-    states = [s for (s, π, G) in batch]
-    target_policies = [π for (s, π, G) in batch]
-    target_values = [G for (s, π, G) in batch]
-
-    (p_pred, v_pred) = f_θ(states)  # batched forward pass
-
-    # Policy loss: cross-entropy between target π and p_pred
-    L_policy = - mean_over_batch( sum_over_actions( π[a] * log(p_pred[a]) ) )
-
-    # Value loss: MSE between G and v_pred
-    L_value = mean_over_batch( (v_pred - G)^2 )
-
-    # Regularization (e.g., L2 on weights)
-    L_reg = λ * ||θ||^2
-
-    L_total = L_policy + L_value + L_reg
-
-    optimizer.zero_grad()
-    L_total.backward()
-    optimizer.step()
-
-    return L_total
-
 """
+AlphaZero-style MCTS with Open-Loop Stochastic UCT, Progressive Widening, and Value Network
+
+This module implements an advanced Monte Carlo Tree Search algorithm for Slay the Spire battles,
+combining:
+- Open-loop stochastic UCT for handling stochastic environments
+- Progressive widening to limit tree growth
+- Neural network priors (policy and value) to guide search
+- Efficient tree management and backup
+"""
+
+import logging
+import math
+import random
+import time
+from typing import Optional, Dict, List, Tuple, Any
+from dataclasses import dataclass
+from collections import defaultdict
+
+import numpy as np
+import torch
+import stsrl.slaythespire as sts
+from stsrl.game_encoding import StsEncodings
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class MCTSConfig:
+    """Configuration for AlphaZero MCTS search."""
+    num_simulations: int = 10000
+    c_puct: float = 1.0  # UCB exploration constant
+    k_pw: float = 1.0  # Progressive widening constant
+    alpha_pw: float = 0.5  # Progressive widening exponent
+    temperature: float = 1.0  # Action sampling temperature
+    use_progressive_widening: bool = True
+    max_depth: int = 100
+    seed: int = 0
+    batch_inference_size: int = 32  # For parallel batch inference
+    min_visit_threshold: int = 1  # Minimum visits before expanding new actions
+
+
+@dataclass
+class MCTSStatistics:
+    """Statistics from MCTS search."""
+    simulations_run: int = 0
+    nodes_created: int = 0
+    leaf_evaluations: int = 0
+    search_time: float = 0.0
+    average_playout_depth: float = 0.0
+    max_tree_depth: int = 0
+    win_count: int = 0
+    loss_count: int = 0
+
+
+class MinMaxStats:
+    """Tracks min/max values for normalization across MCTS trajectory."""
+    
+    def __init__(self):
+        self.maximum = -float('inf')
+        self.minimum = float('inf')
+    
+    def update(self, value: float):
+        """Update with a new value."""
+        self.maximum = max(self.maximum, value)
+        self.minimum = min(self.minimum, value)
+    
+    def normalize(self, value: float) -> float:
+        """Normalize value to [0, 1] range."""
+        if self.maximum > self.minimum:
+            return (value - self.minimum) / (self.maximum - self.minimum)
+        return 0.0
+
+
+class Node:
+    """
+    MCTS node representing a game state.
+    
+    For decision nodes: stores policy priors from neural network
+    For chance nodes: stores outcome samples and expectations
+    """
+    
+    _node_counter = 0
+    
+    def __init__(self, is_chance: bool = False):
+        self.node_id = Node._node_counter
+        Node._node_counter += 1
+        
+        self.is_chance = is_chance
+        self.children: Dict[Any, 'Node'] = {}  # action -> child node
+        self.parent: Optional['Node'] = None
+        self.parent_action: Optional[Any] = None
+        
+        # Statistics
+        self.visit_count = 0
+        self.value_sum = 0.0
+        
+        # For decision nodes
+        self.action_visits: Dict[Any, int] = defaultdict(int)
+        self.action_value_sum: Dict[Any, float] = defaultdict(float)
+        self.policy_prior: Optional[np.ndarray] = None
+        self.value_prior: Optional[float] = None
+        
+        # Depth tracking
+        self.depth = 0
+    
+    def __repr__(self):
+        avg_val = (self.value_sum / self.visit_count) if self.visit_count > 0 else 0.0
+        return (f"Node(id={self.node_id}, visits={self.visit_count}, "
+                f"value={avg_val:.3f}, children={len(self.children)})")
+    
+    def is_expanded(self) -> bool:
+        """Check if node has been initialized with policy/value."""
+        return self.policy_prior is not None
+    
+    def get_q_value(self, action: Any) -> float:
+        """Get Q-value for an action."""
+        visits = self.action_visits.get(action, 0)
+        if visits == 0:
+            return 0.0
+        return self.action_value_sum[action] / visits
+    
+    def increment_visit(self, value: float):
+        """Increment visit count and value sum."""
+        self.visit_count += 1
+        self.value_sum += value
+    
+    def update_action(self, action: Any, value: float):
+        """Update action-specific statistics."""
+        self.action_visits[action] += 1
+        self.action_value_sum[action] += value
+
+
+class AlphaZeroMCTS:
+    """
+    AlphaZero-style MCTS searcher with open-loop stochastic UCT.
+    
+    This class handles:
+    - Tree construction with progressive widening
+    - PUCT-based action selection
+    - Neural network guidance via policy and value heads
+    - Efficient value backup through the tree
+    """
+    
+    def __init__(self, value_network, config: MCTSConfig = None):
+        """
+        Initialize MCTS searcher.
+        
+        Args:
+            value_network: Neural network that outputs (policy, value) predictions
+            config: MCTSConfig for search parameters
+        """
+        self.value_network = value_network
+        self.network = value_network  # Alias for compatibility
+        self.config = config or MCTSConfig()
+        self.rand_gen = random.Random(self.config.seed)
+        np.random.seed(self.config.seed)
+        
+        self.root: Optional[Node] = None
+        self.root_state: Optional[sts.BattleContext] = None
+        
+        self.statistics = MCTSStatistics()
+        self.min_max_stats = MinMaxStats()
+        self.pending_nodes = []  # For batch evaluation
+        
+        logger.debug(f"Initialized AlphaZeroMCTS with config: {self.config}")
+    
+    def search(self, battle_context: sts.BattleContext, num_simulations: int = None) -> Tuple[np.ndarray, Node]:
+        """
+        Run MCTS search from the given battle state.
+        
+        Args:
+            battle_context: Current battle context
+            num_simulations: Number of simulations to run (uses config default if None)
+        
+        Returns:
+            Tuple of (policy_vector, root_node)
+            - policy_vector: Visit-count based policy over legal actions
+            - root_node: Root node of search tree
+        """
+        num_simulations = num_simulations or self.config.num_simulations
+        
+        start_time = time.time()
+        self.statistics = MCTSStatistics()
+        self.min_max_stats = MinMaxStats()
+        
+        # Initialize root
+        self.root_state = sts.BattleContext(battle_context)
+        self.root = Node(is_chance=False)
+        self.root.depth = 0
+        
+        if self._is_terminal(self.root_state):
+            logger.debug("Root state is terminal, returning immediate evaluation")
+            return self._get_policy_vector(self.root), self.root
+        
+        # Initialize root node with network priors
+        self._initialize_node(self.root, self.root_state)
+        
+        # Run simulations
+        for sim_idx in range(num_simulations):
+            if sim_idx % max(1, num_simulations // 10) == 0 and sim_idx > 0:
+                logger.debug(
+                    f"Simulation {sim_idx}/{num_simulations}, "
+                    f"nodes: {self.statistics.nodes_created}, "
+                    f"time: {time.time() - start_time:.2f}s"
+                )
+            
+            self._run_simulation()
+        
+        search_time = time.time() - start_time
+        self.statistics.search_time = search_time
+        self.statistics.simulations_run = num_simulations
+        
+        logger.info(
+            f"MCTS search completed: sims={num_simulations}, time={search_time:.2f}s, "
+            f"nodes_created={self.statistics.nodes_created}, "
+            f"avg_time_per_sim={search_time/num_simulations*1000:.2f}ms, "
+            f"max_depth={self.statistics.max_tree_depth}"
+        )
+        
+        # Return policy based on visit counts
+        policy = self._get_policy_vector(self.root)
+        return policy, self.root
+    
+    def _run_simulation(self):
+        """Run a single MCTS simulation from root to leaf."""
+        # Clone root state for this simulation
+        sim_state = sts.BattleContext(self.root_state)
+        sim_path = [self.root]
+        action_path = []
+        
+        node = self.root
+        depth = 0
+        
+        # Selection and expansion
+        while not self._is_terminal(sim_state) and depth < self.config.max_depth:
+            depth += 1
+            
+            if not node.is_expanded():
+                # Leaf node - initialize with network priors and evaluate
+                self._initialize_node(node, sim_state)
+                leaf_value = node.value_prior or 0.0
+                self.statistics.leaf_evaluations += 1
+                break
+            
+            # Decision node: select via PUCT
+            if self.config.use_progressive_widening and len(node.children) < self._get_max_children(node):
+                # Can expand - try to add a new action
+                action = self._sample_unexpanded_action(node, sim_state)
+                if action is not None:
+                    sim_state.execute(action)
+                    child_node = Node(is_chance=False)
+                    child_node.depth = node.depth + 1
+                    node.children[action] = child_node
+                    child_node.parent = node
+                    child_node.parent_action = action
+                    sim_path.append(child_node)
+                    action_path.append(action)
+                    self.statistics.nodes_created += 1
+                    
+                    # Initialize child node
+                    self._initialize_node(child_node, sim_state)
+                    leaf_value = child_node.value_prior or 0.0
+                    self.statistics.leaf_evaluations += 1
+                    break
+            
+            # Otherwise, select best child via PUCT
+            action = self._select_action_puct(node, sim_state)
+            if action is None:
+                break
+            
+            sim_state.execute(action)
+            next_node = node.children[action]
+            sim_path.append(next_node)
+            action_path.append(action)
+            node = next_node
+        
+        # Terminal node evaluation
+        if self._is_terminal(sim_state):
+            leaf_value = self._evaluate_terminal_state(sim_state)
+            self.statistics.leaf_evaluations += 1
+            
+            if sim_state.outcome == sts.BattleOutcome.PLAYER_VICTORY:
+                self.statistics.win_count += 1
+            else:
+                self.statistics.loss_count += 1
+        else:
+            # Max depth reached
+            leaf_value = 0.0
+        
+        # Update max depth
+        self.statistics.max_tree_depth = max(self.statistics.max_tree_depth, depth)
+        
+        # Backup value through the path
+        self._backup(sim_path, action_path, leaf_value)
+    
+    def _initialize_node(self, node: Node, state: sts.BattleContext):
+        """Initialize node with network priors."""
+        if node.is_expanded():
+            return
+        
+        # Get state vector
+        obs = self._get_state_vector(state)
+        
+        # Network inference
+        with torch.no_grad():
+            obs_tensor = torch.FloatTensor(obs).unsqueeze(0).to(self.value_network.device if hasattr(self.value_network, 'device') else 'cpu')
+            policy, value = self.value_network(obs_tensor)
+            policy = policy[0].cpu().numpy()
+            value = value[0].item()
+        
+        # Apply legal action mask
+        legal_actions = state.get_available_actions()
+        legal_mask = np.zeros(StsEncodings.encodingInstance.battle_action_space_size)
+        for action in legal_actions:
+            action_idx = StsEncodings.encode_battle_action(action)
+            if action_idx < len(legal_mask):
+                legal_mask[action_idx] = 1.0
+        
+        # Mask illegal actions and normalize
+        policy = policy * legal_mask
+        policy_sum = policy.sum()
+        if policy_sum > 0:
+            policy = policy / policy_sum
+        else:
+            # Fallback: uniform over legal actions
+            policy = legal_mask / (legal_mask.sum() + 1e-8)
+        
+        node.policy_prior = policy
+        node.value_prior = float(np.clip(value, -1.0, 1.0))
+    
+    def _get_state_vector(self, state: sts.BattleContext) -> np.ndarray:
+        """Extract normalized state vector for network inference."""
+        # Use a dummy game context for encoding
+        # In production, this should be passed in or cached
+        gc = sts.GameContext()
+        obs = StsEncodings.encode_battle(gc, state)
+        # Convert to numpy array if it's a list
+        if isinstance(obs, list):
+            obs = np.array(obs, dtype=np.float32)
+        max_vals = StsEncodings.nniInstance.getBattleObservationMaximums()
+        # Convert max_vals to numpy array if it's a list
+        if isinstance(max_vals, list):
+            max_vals = np.array(max_vals, dtype=np.float32)
+        return obs / (max_vals + 1e-8)
+    
+    def _select_action_puct(self, node: Node, state: sts.BattleContext) -> Optional[Any]:
+        """Select action using PUCT formula."""
+        if not node.children:
+            return None
+        
+        legal_actions = state.get_available_actions()
+        legal_action_set = {a for a in legal_actions}
+        
+        best_score = -float('inf')
+        best_action = None
+        
+        total_visits = node.visit_count + 1e-8
+        
+        for action in node.children.keys():
+            if action not in legal_action_set:
+                continue
+            
+            child = node.children[action]
+            q_value = node.get_q_value(action)
+            action_visits = node.action_visits[action]
+            
+            # Get policy prior for this action
+            action_idx = StsEncodings.encode_battle_action(action)
+            prior = node.policy_prior[action_idx] if action_idx < len(node.policy_prior) else 1e-8
+            
+            # PUCT formula: Q + c_puct * P * sqrt(N) / (1 + n)
+            exploration = self.config.c_puct * prior * math.sqrt(total_visits) / (1.0 + action_visits)
+            score = q_value + exploration
+            
+            if score > best_score:
+                best_score = score
+                best_action = action
+        
+        return best_action
+    
+    def _sample_unexpanded_action(self, node: Node, state: sts.BattleContext) -> Optional[Any]:
+        """Sample an unexpanded action proportional to policy prior."""
+        legal_actions = state.get_available_actions()
+        unexpanded = [a for a in legal_actions if a not in node.children]
+        
+        if not unexpanded:
+            return None
+        
+        # Sample from policy prior
+        if node.policy_prior is not None:
+            priorities = np.zeros(len(unexpanded))
+            for i, action in enumerate(unexpanded):
+                action_idx = StsEncodings.encode_battle_action(action)
+                if action_idx < len(node.policy_prior):
+                    priorities[i] = node.policy_prior[action_idx]
+            
+            if priorities.sum() > 0:
+                priorities = priorities / priorities.sum()
+                idx = self.rand_gen.choices(range(len(unexpanded)), weights=priorities, k=1)[0]
+                return unexpanded[idx]
+        
+        # Fallback to uniform
+        return self.rand_gen.choice(unexpanded)
+    
+    def _is_terminal(self, state: sts.BattleContext) -> bool:
+        """Check if state is terminal."""
+        return state.outcome != sts.BattleOutcome.UNDECIDED
+    
+    def _evaluate_terminal_state(self, state: sts.BattleContext) -> float:
+        """Evaluate a terminal state."""
+        if state.outcome == sts.BattleOutcome.PLAYER_VICTORY:
+            # Reward for winning with high HP
+            hp_ratio = state.player.hp / max(state.player.max_hp, 1.0)
+            return 1.0 + hp_ratio * 0.5
+        else:
+            # Penalty for losing
+            return -1.0
+    
+    def _backup(self, path: List[Node], action_path: List[Any], value: float):
+        """Backup value through the path with proper action statistics."""
+        self.min_max_stats.update(value)
+        
+        # Update nodes and edge statistics
+        for i in range(len(path) - 1):
+            node = path[i]
+            action = action_path[i]
+            
+            node.update_action(action, value)
+            node.increment_visit(value)
+        
+        # Last node (leaf)
+        if path:
+            path[-1].increment_visit(value)
+    
+    def _get_policy_vector(self, node: Node) -> np.ndarray:
+        """Get policy vector based on visit counts."""
+        policy = np.zeros(StsEncodings.encodingInstance.battle_action_space_size)
+        
+        if node.visit_count == 0:
+            return policy
+        
+        total_visits = node.visit_count
+        
+        for action, visits in node.action_visits.items():
+            # Handle both integer IDs (for testing) and SearchAction objects
+            if isinstance(action, int):
+                action_idx = action
+            else:
+                action_idx = StsEncodings.encode_battle_action(action)
+            if action_idx < len(policy):
+                policy[action_idx] = visits / total_visits
+        
+        # Ensure policy sums to approximately 1 for visited actions
+        policy_sum = policy.sum()
+        if policy_sum > 0 and abs(policy_sum - 1.0) > 1e-5:
+            # Renormalize if needed (due to floating point errors or missing actions)
+            policy = policy / policy_sum
+        
+        return policy
+    
+    def _get_max_children(self, node: Node) -> int:
+        """Get max children for progressive widening."""
+        if not self.config.use_progressive_widening:
+            return float('inf')
+        
+        visits = max(node.visit_count, 1)
+        max_children = max(1, int(self.config.k_pw * (visits ** self.config.alpha_pw)))
+        return max_children
+    
+    def update_root(self, action: Any):
+        """Update root after taking an action in the actual game."""
+        if action in self.root.children:
+            self.root = self.root.children[action]
+            logger.debug(
+                f"Root updated with action {action}, "
+                f"new subtree: visits={self.root.visit_count}, children={len(self.root.children)}"
+            )
+        else:
+            logger.warning(f"Root update action {action} not in tree, resetting")
+            self.root = None
+    
+    def get_best_action(self) -> Optional[Any]:
+        """Get the action with highest visit count (greedy)."""
+        if not self.root or not self.root.children:
+            return None
+        
+        best_action = max(self.root.children.keys(), 
+                         key=lambda a: self.root.action_visits[a])
+        return best_action
+    
+    def get_action_with_temperature(self, temperature: float = 1.0) -> Optional[Any]:
+        """Sample action proportional to visits with temperature."""
+        if not self.root or not self.root.children:
+            return None
+        
+        visits = np.array([self.root.action_visits[a] for a in self.root.children.keys()])
+        
+        if temperature == 0:
+            return max(self.root.children.keys(), key=lambda a: self.root.action_visits[a])
+        
+        # Apply temperature
+        visits = visits ** (1.0 / temperature)
+        visits = visits / (visits.sum() + 1e-8)
+        
+        action_list = list(self.root.children.keys())
+        idx = self.rand_gen.choices(range(len(action_list)), weights=visits, k=1)[0]
+        return action_list[idx]

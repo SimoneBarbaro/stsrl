@@ -1,0 +1,46 @@
+{
+  "alpha_zero_training": {
+    "num_iterations": 100,
+    "num_episodes_per_iteration": 32,
+    "num_simulations_per_state": 1000,
+    "batch_size": 32,
+    "updates_per_iteration": 100,
+    "learning_rate": 1e-3,
+    "weight_decay": 1e-4,
+    "hidden_size": 512,
+    "num_layers": 4,
+    "dropout": 0.2,
+    "c_puct": 1.25,
+    "temperature": 1.0,
+    "use_progressive_widening": true,
+    "max_replay_buffer_size": 100000,
+    "checkpoint_dir": "./checkpoints/alpha_zero",
+    "save_interval": 5,
+    "eval_episodes": 10,
+    "eval_interval": 5,
+    "device": "cuda"
+  },
+  "mcts_parameters": {
+    "num_simulations": 10000,
+    "c_puct": 1.25,
+    "k_pw": 1.0,
+    "alpha_pw": 0.5,
+    "temperature": 1.0,
+    "use_progressive_widening": true,
+    "max_depth": 100,
+    "batch_inference_size": 32,
+    "seed": 0
+  },
+  "network_parameters": {
+    "hidden_size": 512,
+    "num_layers": 4,
+    "dropout": 0.2,
+    "learning_rate": 1e-3,
+    "weight_decay": 1e-4
+  },
+  "evaluation": {
+    "eval_episodes": 100,
+    "eval_interval": 5,
+    "metrics": ["win_rate", "avg_turns", "avg_damage_taken", "avg_damage_dealt"]
+  }
+}
