@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 Quick example of using AlphaZero MCTS agent.
 
@@ -9,17 +8,16 @@ This script demonstrates:
 """
 
 import logging
-import sys
 from pathlib import Path
 
+import stsrl.slaythespire as sts
 import torch
 
-from stsrl.environments.battle_env import StsBattleEnvironment
-from stsrl.trainer.alpha_zero_trainer import AlphaZeroTrainer, TrainingConfig
-from stsrl.models.alpha_zero_value_network import BattleValueNetwork
 from stsrl.agents.alpha_zero_agent import AlphaZeroBattleAgent
-from stsrl.evaluation.alpha_zero_evaluation import BattleEvaluator, AgentComparison
+from stsrl.environments.battle_env import StsBattleEnvironment
+from stsrl.evaluation.alpha_zero_evaluation import BattleEvaluator
 from stsrl.game_encoding import StsEncodings
+from stsrl.trainer.alpha_zero_trainer import AlphaZeroTrainer, TrainingConfig
 
 # Setup logging
 logging.basicConfig(
@@ -39,7 +37,7 @@ def example_quick_training():
     config = TrainingConfig(
         num_iterations=5,  # Very small for demo
         num_episodes_per_iteration=4,
-        num_simulations_per_state=100,
+        num_simulations_per_state=10000,
         batch_size=16,
         updates_per_iteration=10,
         checkpoint_dir=Path("./demo_checkpoints"),
@@ -59,30 +57,16 @@ def example_quick_training():
     return trainer
 
 
-def example_inference():
+def example_inference(agent: AlphaZeroBattleAgent):
     """Example of inference with trained agent."""
     logger.info("=" * 80)
     logger.info("Example: Inference")
     logger.info("=" * 80)
     
     # Create network
-    obs_size = 256
+    obs_size = 10454
     action_size = StsEncodings.encodingInstance.battle_action_space_size
-    
-    network = BattleValueNetwork(
-        input_size=obs_size,
-        num_actions=action_size,
-        hidden_size=256,
-        num_layers=3,
-        device="cuda" if torch.cuda.is_available() else "cpu"
-    )
-    
-    logger.info(f"Created network with {action_size} actions")
-    
-    # Create agent
-    agent = AlphaZeroBattleAgent(network, num_simulations=500)
-    logger.info("Created AlphaZero agent")
-    
+
     # Play a few battles
     env = StsBattleEnvironment()
     wins = 0
@@ -95,7 +79,7 @@ def example_inference():
             obs, reward, done, _, _ = env.step(action)
             
             if done:
-                if env.bc.outcome == __import__('stsrl.slaythespire', fromlist=['BattleOutcome']).BattleOutcome.PLAYER_VICTORY:
+                if env.bc.outcome == sts.BattleOutcome.PLAYER_VICTORY:
                     wins += 1
                     logger.info(f"Episode {episode + 1}: WIN")
                 else:
@@ -105,23 +89,12 @@ def example_inference():
     logger.info(f"Win rate: {wins}/3")
 
 
-def example_evaluation():
+def example_evaluation(agent: AlphaZeroBattleAgent):
     """Example of agent evaluation."""
     logger.info("=" * 80)
     logger.info("Example: Evaluation")
     logger.info("=" * 80)
-    
-    # Create network
-    network = BattleValueNetwork(
-        input_size=256,
-        num_actions=StsEncodings.encodingInstance.battle_action_space_size,
-        hidden_size=256,
-        num_layers=3,
-        device="cuda" if torch.cuda.is_available() else "cpu"
-    )
-    
-    agent = AlphaZeroBattleAgent(network, num_simulations=500)
-    
+
     # Evaluate
     env = StsBattleEnvironment()
     evaluator = BattleEvaluator(env)
@@ -133,24 +106,12 @@ def example_evaluation():
 
 def main():
     """Run examples."""
-    import argparse
-    
-    parser = argparse.ArgumentParser(description="AlphaZero examples")
-    parser.add_argument(
-        'example',
-        choices=['training', 'inference', 'evaluation'],
-        help='Which example to run'
-    )
-    
-    args = parser.parse_args()
-    
-    if args.example == 'training':
-        example_quick_training()
-    elif args.example == 'inference':
-        example_inference()
-    elif args.example == 'evaluation':
-        example_evaluation()
-    
+    trainer = example_quick_training()
+    agent = AlphaZeroBattleAgent(trainer.network)
+    example_inference(agent)
+
+    example_evaluation(agent)
+
     logger.info("Done!")
 
 

@@ -263,11 +263,11 @@ class AlphaZeroTrainer:
             trajectory.append(step)
             
             # Execute action
-            action = StsEncodings.decode_battle_action(action_idx)
-            obs, reward, terminated, truncated, info = self.env.step(action)
+            obs, reward, terminated, truncated, info = self.env.step(action_idx)
             step_count += 1
             
             # Update MCTS root for next state
+            action = StsEncodings.decode_battle_action(action_idx)
             if root and action in root.children:
                 self.mcts.root = root.children[action]
             else:

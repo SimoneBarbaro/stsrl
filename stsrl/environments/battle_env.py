@@ -109,21 +109,19 @@ class StsBattleEnvironment(gymnasium.Env):
         self.starting_hp = self.bc.player.hp
         self.prev_hp = self.starting_hp
 
-    def step(self, action):
+    def step(self, action: int | sts.SearchAction):
         actions = self.bc.get_available_actions()
-        action = StsEncodings.decode_battle_action(action)
+        if not isinstance(action, sts.SearchAction):
+            action = StsEncodings.decode_battle_action(action)
         if self.turn != self.bc.turn:
             self.turn = self.bc.turn
             logger.debug("Battle context -> %s", str(self.bc))
         logger.debug("Battle context available actions-> %s", ";".join([a.print_desc(self.bc) for a in actions]))
         logger.debug("Battle context execute action-> %s", action.print_desc(self.bc))
 
-        # TODO unnecessary
-        if action.value in [a.value for a in actions]:
-            self.bc.execute(action)
-        else:
-            raise NotImplementedError(
-                f"Somehow we got a invalid action: {action.print_desc(self.bc)}, expected: {[a.print_desc(self.bc) for a in actions]}")
+        assert action.value in [a.value for a in actions]
+
+        self.bc.execute(action)
 
         reward = 0
         truncated = False
@@ -133,7 +131,7 @@ class StsBattleEnvironment(gymnasium.Env):
             if self.bc.outcome == sts.BattleOutcome.PLAYER_LOSS:
                 reward = -1
             else:
-                reward = (self.bc.player.hp / self.starting_hp) + (self.bc.player.max_hp / self.gc.max_hp - 1)
+                reward = (self.bc.player.hp / (self.starting_hp + 1e-9)) + (self.bc.player.max_hp / self.gc.max_hp - 1)
             terminated = True
         # Let's try some reward for progressing battle
         elif self.turn != self.bc.turn:

@@ -129,7 +129,28 @@ class Node:
         """Update action-specific statistics."""
         self.action_visits[action] += 1
         self.action_value_sum[action] += value
-
+    def get_best_action(self) -> Optional[Any]:
+        """Get action with highest visit count."""
+        if not self.children:
+            return None
+        return max(self.children.keys(), key=lambda a: self.action_visits[a])
+    def get_action_with_temperature(self, temperature: float) -> Optional[Any]:
+        """Sample action proportional to visits with temperature."""
+        if not self.children:
+            return None
+        
+        visits = np.array([self.action_visits[a] for a in self.children.keys()])
+        
+        if temperature == 0:
+            return max(self.children.keys(), key=lambda a: self.action_visits[a])
+        
+        # Apply temperature
+        visits = visits ** (1.0 / temperature)
+        visits = visits / (visits.sum() + 1e-8)
+        
+        action_list = list(self.children.keys())
+        idx = np.random.choice(len(action_list), p=visits)
+        return action_list[idx]
 
 class AlphaZeroMCTS:
     """
