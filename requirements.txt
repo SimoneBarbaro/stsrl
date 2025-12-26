@@ -21,3 +21,4 @@ torchrl==0.4.0
 dm_tree
 grpcio
 gputil
+optuna==4.6.0

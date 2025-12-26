@@ -232,7 +232,7 @@ class AlphaZeroMCTS:
         self.statistics.search_time = search_time
         self.statistics.simulations_run = num_simulations
         
-        logger.info(
+        logger.debug(
             f"MCTS search completed: sims={num_simulations}, time={search_time:.2f}s, "
             f"nodes_created={self.statistics.nodes_created}, "
             f"avg_time_per_sim={search_time/num_simulations*1000:.2f}ms, "

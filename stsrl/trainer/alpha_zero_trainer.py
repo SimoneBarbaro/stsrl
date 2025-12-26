@@ -5,14 +5,14 @@ Handles:
 - Self-play data generation with MCTS
 - Network training with policy and value losses
 - Support for both battle-only and full game training
-- Logging and evaluation
+- Logging and evaluation with TensorBoard integration
 """
 
 import logging
 import random
 import time
 from typing import List, Tuple, Dict, Optional
-from dataclasses import dataclass
+from dataclasses import dataclass, asdict
 from pathlib import Path
 from collections import deque
 
@@ -26,6 +26,7 @@ from stsrl.environments.battle_env import StsBattleEnvironment, StsBattleFromSav
 from stsrl.game_encoding import StsEncodings
 from stsrl.mcts.alpha_zero_mcts import AlphaZeroMCTS, MCTSConfig
 from stsrl.models.alpha_zero_value_network import BattleValueNetwork
+from stsrl.trainer.tensorboard_logger import TensorBoardLogger, TrainingMetricsTracker
 
 logger = logging.getLogger(__name__)
 
@@ -60,12 +61,20 @@ class TrainingConfig:
     checkpoint_dir: Path = Path("./checkpoints")
     save_interval: int = 5
     
+    # TensorBoard logging
+    tb_log_dir: Path = Path("./runs")
+    tb_experiment_name: str = "alpha_zero"
+    
     # Device
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
     
     # Evaluation
     eval_episodes: int = 10
     eval_interval: int = 5
+    
+    # Data source (for savefile training)
+    use_savefiles: bool = False
+    savefile_dir: Optional[Path] = None
 
 
 @dataclass
@@ -129,6 +138,11 @@ class AlphaZeroTrainer:
         # Replay buffer
         self.replay_buffer: deque = deque(maxlen=config.max_replay_buffer_size)
         
+        # TensorBoard logging
+        self.tb_logger = TensorBoardLogger(config.tb_log_dir, config.tb_experiment_name)
+        self.metrics_tracker = TrainingMetricsTracker(self.tb_logger)
+        self.metrics_tracker.log_config(asdict(config))
+        
         # Training stats
         self.iteration = 0
         self.total_steps = 0
@@ -140,60 +154,124 @@ class AlphaZeroTrainer:
             'avg_episode_length': [],
         }
         
+        # Count network parameters
+        trainable_params = sum(p.numel() for p in self.network.parameters() if p.requires_grad)
+        total_params = sum(p.numel() for p in self.network.parameters())
+        self.metrics_tracker.log_network_stats(trainable_params, total_params)
+        
         logger.info(f"Initialized AlphaZeroTrainer with device={config.device}")
+        logger.info(f"Trainable parameters: {trainable_params:,} / {total_params:,}")
     
     def train(self):
         """Main training loop."""
         logger.info(f"Starting training for {self.config.num_iterations} iterations")
         
-        for iteration in range(self.iteration, self.config.num_iterations):
-            self.iteration = iteration
-            
-            # 1. Self-play data generation
-            logger.info(f"\n=== Iteration {iteration + 1}/{self.config.num_iterations} ===")
-            logger.info("Generating self-play data...")
-            
-            episode_data = self._generate_self_play_data()
-            
-            # Add to replay buffer
-            for trajectory in episode_data:
-                self.replay_buffer.extend(trajectory)
-            
-            logger.info(f"Generated {len(episode_data)} episodes, buffer size: {len(self.replay_buffer)}")
-            
-            # 2. Train network
-            logger.info("Training network...")
-            train_stats = self._train_network()
-            
-            # Log statistics
-            self.training_stats['policy_loss'].append(train_stats['policy_loss'])
-            self.training_stats['value_loss'].append(train_stats['value_loss'])
-            self.training_stats['total_loss'].append(train_stats['total_loss'])
-            
-            logger.info(
-                f"Training: policy_loss={train_stats['policy_loss']:.4f}, "
-                f"value_loss={train_stats['value_loss']:.4f}, "
-                f"total_loss={train_stats['total_loss']:.4f}"
-            )
-            
-            # 3. Evaluation
-            if (iteration + 1) % self.config.eval_interval == 0:
-                logger.info("Evaluating...")
-                eval_stats = self._evaluate()
-                self.training_stats['win_rate'].append(eval_stats['win_rate'])
-                self.training_stats['avg_episode_length'].append(eval_stats['avg_length'])
+        try:
+            for iteration in range(self.iteration, self.config.num_iterations):
+                self.iteration = iteration
+                self.metrics_tracker.iteration = iteration
+                
+                # 1. Self-play data generation
+                logger.info(f"\n=== Iteration {iteration + 1}/{self.config.num_iterations} ===")
+                logger.info("Generating self-play data...")
+                
+                episode_data = self._generate_self_play_data()
+                sp_stats = self._compute_self_play_stats(episode_data)
+                
+                # Add to replay buffer
+                for trajectory in episode_data:
+                    self.replay_buffer.extend(trajectory)
+                
+                logger.info(f"Generated {len(episode_data)} episodes, buffer size: {len(self.replay_buffer)}")
+                
+                # Log self-play stats to tensorboard
+                self.metrics_tracker.log_self_play_stats(
+                    len(episode_data),
+                    sp_stats['avg_length'],
+                    sp_stats['win_rate'],
+                    sp_stats['avg_reward']
+                )
+                
+                # 2. Train network
+                logger.info("Training network...")
+                train_stats = self._train_network()
+                
+                # Log statistics
+                self.training_stats['policy_loss'].append(train_stats['policy_loss'])
+                self.training_stats['value_loss'].append(train_stats['value_loss'])
+                self.training_stats['total_loss'].append(train_stats['total_loss'])
+                
+                # Log training metrics to tensorboard
+                self.metrics_tracker.log_training_step(
+                    train_stats['policy_loss'],
+                    train_stats['value_loss'],
+                    train_stats['total_loss'],
+                    learning_rate=self.config.learning_rate
+                )
                 
                 logger.info(
-                    f"Evaluation: win_rate={eval_stats['win_rate']:.2%}, "
-                    f"avg_length={eval_stats['avg_length']:.1f}"
+                    f"Training: policy_loss={train_stats['policy_loss']:.4f}, "
+                    f"value_loss={train_stats['value_loss']:.4f}, "
+                    f"total_loss={train_stats['total_loss']:.4f}"
                 )
-            
-            # 4. Checkpointing
-            if (iteration + 1) % self.config.save_interval == 0:
-                self._save_checkpoint(iteration)
+                
+                # Log data stats
+                self.metrics_tracker.log_data_stats(
+                    len(self.replay_buffer),
+                    len(self.replay_buffer) // self.config.batch_size,
+                    min(self.config.batch_size, len(self.replay_buffer))
+                )
+                
+                # 3. Evaluation
+                if (iteration + 1) % self.config.eval_interval == 0:
+                    logger.info("Evaluating...")
+                    eval_stats = self._evaluate()
+                    self.training_stats['win_rate'].append(eval_stats['win_rate'])
+                    self.training_stats['avg_episode_length'].append(eval_stats['avg_length'])
+                    
+                    # Log evaluation metrics to tensorboard
+                    self.metrics_tracker.log_evaluation(
+                        eval_stats['win_rate'],
+                        eval_stats['avg_length'],
+                        eval_stats.get('avg_damage_taken', 0),
+                        eval_stats.get('avg_damage_dealt', 0)
+                    )
+                    
+                    logger.info(
+                        f"Evaluation: win_rate={eval_stats['win_rate']:.2%}, "
+                        f"avg_length={eval_stats['avg_length']:.1f}"
+                    )
+                
+                # Move to next iteration in metrics tracker
+                self.metrics_tracker.increment_iteration()
+                self.metrics_tracker.flush()
+                
+                # 4. Checkpointing
+                if (iteration + 1) % self.config.save_interval == 0:
+                    self._save_checkpoint(iteration)
+        
+        finally:
+            # Always close tensorboard logger
+            self.metrics_tracker.close()
+            logger.info("Training completed")
+    
+    def _compute_self_play_stats(self, episode_data: List[List[TrajectoryStep]]) -> Dict[str, float]:
+        """Compute statistics from self-play episodes."""
+        lengths = [len(traj) for traj in episode_data]
+        rewards = [traj[-1].value_target if traj else 0.0 for traj in episode_data]
+        wins = sum(1 for r in rewards if r > 0.5)
+        
+        return {
+            'avg_length': np.mean(lengths) if lengths else 0,
+            'win_rate': wins / len(episode_data) if episode_data else 0,
+            'avg_reward': np.mean(rewards) if rewards else 0
+        }
     
     def _generate_self_play_data(self) -> List[List[TrajectoryStep]]:
         """Generate self-play episodes using MCTS."""
+        # Set network to eval mode for inference
+        self.network.eval()
+        
         episode_trajectories = []
         episode_stats = {
             'lengths': [],
@@ -274,13 +352,17 @@ class AlphaZeroTrainer:
                 self.mcts.root = None
             
             if terminated or truncated:
-                # Episode finished - compute final reward
-                final_reward = reward
+                # Episode finished - compute Monte Carlo returns with proper discounting
+                final_reward = float(reward)
                 
-                # Fill in value targets (simple bootstrapping)
-                for step in trajectory:
-                    step.value_target = final_reward
-                    final_reward *= 0.99  # Discount
+                # Fill in value targets using Monte Carlo returns
+                # Go backwards through trajectory with discount factor
+                discount_factor = 0.99
+                accumulated_reward = final_reward
+                
+                for step in reversed(trajectory):
+                    step.value_target = accumulated_reward
+                    accumulated_reward = accumulated_reward * discount_factor
                 
                 break
         
@@ -308,9 +390,12 @@ class AlphaZeroTrainer:
             logger.warning("Replay buffer too small for training")
             return {'policy_loss': 0.0, 'value_loss': 0.0, 'total_loss': 0.0}
         
+        # Set network to training mode
+        self.network.train()
+        
         total_policy_loss = 0.0
         total_value_loss = 0.0
-        total_loss = 0.0
+        total_total_loss = 0.0
         num_updates = 0
         
         for update_idx in range(self.config.updates_per_iteration):
@@ -329,14 +414,21 @@ class AlphaZeroTrainer:
             # Forward pass
             policy_pred, value_pred = self.network(states_tensor)
             
+            # Ensure policy is properly normalized
+            policy_pred = policy_pred / (policy_pred.sum(dim=-1, keepdim=True) + 1e-8)
+            target_policies_tensor = target_policies_tensor / (target_policies_tensor.sum(dim=-1, keepdim=True) + 1e-8)
+            
             # Compute losses
-            policy_loss = F.kl_div(
+            # Use cross entropy for policy loss (more stable than KL div for this use case)
+            policy_loss = F.cross_entropy(
                 torch.log(policy_pred + 1e-8),
-                target_policies_tensor,
-                reduction='batchmean'
+                torch.argmax(target_policies_tensor, dim=-1)
             )
             
-            value_loss = F.mse_loss(value_pred, target_values_tensor)
+            # Value loss with proper scaling
+            # Clamp value targets to [-1, 1] range since network outputs tanh
+            target_values_clamped = torch.clamp(target_values_tensor, -1.0, 1.0)
+            value_loss = F.mse_loss(value_pred, target_values_clamped)
             
             total_loss = policy_loss + value_loss
             
@@ -346,14 +438,14 @@ class AlphaZeroTrainer:
             torch.nn.utils.clip_grad_norm_(self.network.parameters(), 1.0)
             self.optimizer.step()
             
-            total_policy_loss += policy_loss.item()
-            total_value_loss += value_loss.item()
-            total_loss += total_loss.item()
+            total_policy_loss += policy_loss.detach().item()
+            total_value_loss += value_loss.detach().item()
+            total_total_loss += total_loss.detach().item()
             num_updates += 1
         
         avg_policy_loss = total_policy_loss / max(num_updates, 1)
         avg_value_loss = total_value_loss / max(num_updates, 1)
-        avg_total_loss = total_loss / max(num_updates, 1)
+        avg_total_loss = total_total_loss / max(num_updates, 1)
         
         return {
             'policy_loss': avg_policy_loss,
@@ -362,34 +454,49 @@ class AlphaZeroTrainer:
         }
     
     def _evaluate(self) -> Dict[str, float]:
-        """Evaluate the current model."""
+        """Evaluate the current model using MCTS for better decision making."""
+        # Set network to eval mode
+        self.network.eval()
+        
         wins = 0
         episode_lengths = []
         
-        for _ in range(self.config.eval_episodes):
-            obs, info = self.env.reset()
-            episode_length = 0
-            
-            while True:
-                state = obs["observations"]
-                action_mask = obs["action_mask"]
+        with torch.no_grad():  # Don't track gradients during evaluation
+            for _ in range(self.config.eval_episodes):
+                obs, info = self.env.reset()
+                episode_length = 0
                 
-                # Greedy action selection
-                bc = self.env.bc
-                policy, _ = self.mcts.search(bc, self.config.num_simulations_per_state // 2)
+                while True:
+                    state = obs["observations"]
+                    action_mask = obs["action_mask"]
+                    legal_actions = info.get("legal_actions", [])
+                    
+                    if not legal_actions:
+                        break
+                    
+                    # Use MCTS for evaluation (better decision making with fewer simulations)
+                    bc = self.env.bc
+                    policy, root = self.mcts.search(bc, num_simulations=100)  # Fewer sims for speed
+                    
+                    # Greedy action selection from MCTS policy
+                    action_idx = np.argmax(policy * action_mask)
+                    action = StsEncodings.decode_battle_action(action_idx)
+                    
+                    obs, reward, terminated, truncated, info = self.env.step(action)
+                    episode_length += 1
+                    
+                    # Update MCTS root for next state
+                    if root and action in root.children:
+                        self.mcts.root = root.children[action]
+                    else:
+                        self.mcts.root = None
+                    
+                    if terminated or truncated:
+                        if reward > 0:
+                            wins += 1
+                        break
                 
-                action_idx = np.argmax(policy * action_mask)
-                action = StsEncodings.decode_battle_action(action_idx)
-                
-                obs, reward, terminated, truncated, info = self.env.step(action)
-                episode_length += 1
-                
-                if terminated or truncated:
-                    if reward > 0:
-                        wins += 1
-                    break
-            
-            episode_lengths.append(episode_length)
+                episode_lengths.append(episode_length)
         
         win_rate = wins / self.config.eval_episodes
         avg_length = np.mean(episode_lengths)
