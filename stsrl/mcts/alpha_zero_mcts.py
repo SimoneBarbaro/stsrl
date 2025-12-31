@@ -443,16 +443,16 @@ class AlphaZeroMCTS:
         self.min_max_stats.update(value)
         
         # Update nodes and edge statistics
-        for i in range(len(path) - 1):
+        # Include all nodes in the path (not just interior nodes)
+        for i in range(len(path)):
             node = path[i]
-            action = action_path[i]
             
-            node.update_action(action, value)
             node.increment_visit(value)
-        
-        # Last node (leaf)
-        if path:
-            path[-1].increment_visit(value)
+            
+            # Update action statistics for nodes that have incoming edges
+            if i < len(action_path):
+                action = action_path[i]
+                node.update_action(action, value)
     
     def _get_policy_vector(self, node: Node) -> np.ndarray:
         """Get policy vector based on visit counts."""
