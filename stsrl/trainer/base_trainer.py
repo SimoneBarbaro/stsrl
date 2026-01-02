@@ -37,7 +37,7 @@ class BaseTrainer(abc.ABC):
         self.value_losses: List[float] = []
     
     @abc.abstractmethod
-    def _play_episode(self, max_steps: int = 1000) -> Tuple[float, int]:
+    def play_episode(self, max_steps: int = 1000) -> Tuple[float, int]:
         """Play one episode of the game.
         
         Args:
@@ -65,7 +65,7 @@ class BaseTrainer(abc.ABC):
         """
         for episode in range(num_episodes):
             # Play episode
-            reward, length = self._play_episode(max_steps)
+            reward, length = self.play_episode(max_steps)
             self.episode_rewards.append(reward)
             self.episode_lengths.append(length)
             

@@ -120,6 +120,8 @@ class SimpleAlphaZeroMCTS:
         self.c_puct = c_puct  # Increased for better exploration
         self.root = None
         self.num_actions = network.num_actions
+        # Get device from network parameters
+        self.device = next(network.parameters()).device
     
     def search(self, env, state: np.ndarray) -> Tuple[np.ndarray, SimpleMCTSNode]:
         """Run MCTS search."""
@@ -153,7 +155,7 @@ class SimpleAlphaZeroMCTS:
         else:
             obs_array = state
             
-        state_tensor = torch.FloatTensor(obs_array).unsqueeze(0)
+        state_tensor = torch.FloatTensor(obs_array).unsqueeze(0).to(self.device)
         with torch.no_grad():
             policy, value = self.network(state_tensor)
         
@@ -176,7 +178,7 @@ class SimpleAlphaZeroMCTS:
         obs, info = env_copy.reset()
         
         # Use the init_state (already at the right state point)
-        obs = init_state.copy() if isinstance(init_state, dict) else init_state.copy()
+        obs = init_state.copy()
         
         # Update info based on obs if it's a dict
         if isinstance(obs, dict) and 'action_mask' in obs:
@@ -198,7 +200,7 @@ class SimpleAlphaZeroMCTS:
             
             # Try to select an expanded action first using PUCT
             action = self._select_action_puct(node, action_mask)
-            
+            logger.debug(f"Depth {depth}: Selected action {action} with PUCT at node {node.node_id}")
             # With probability epsilon, explore an unexpanded action instead
             # This ensures we don't get stuck in local branches
             epsilon = 0.1  # 10% chance to explore unexpanded (reduced from 25%)
@@ -221,14 +223,19 @@ class SimpleAlphaZeroMCTS:
                     # Ensure probabilities sum to 1
                     priorities = priorities / priorities.sum()
                     action = np.random.choice(unexpanded_legal, p=priorities)
-            
+                    logger.debug(f"Depth {depth}: Selected action {action} with epsilon greedy at node {node.node_id}")
+
             # If still no action found, sample from policy
             if action is None:
+                # First mask invalid actions
+                masked_policy = node.policy_prior.copy()
+                masked_policy[~action_mask] = 0.0
+                masked_policy = masked_policy / masked_policy.sum()
                 action = np.random.choice(
                     self.num_actions,
-                    p=node.policy_prior / (node.policy_prior.sum() + 1e-8)
+                    p=masked_policy
                 )
-            
+                logger.debug(f"Depth {depth}: Selected action {action} by sampling policy at node {node.node_id}")
             # Take action in environment
             next_obs, reward, terminated, truncated, info = env_copy.step(action)
             terminal = terminated or truncated
@@ -410,7 +417,7 @@ class SimpleAlphaZeroTrainer(BaseTrainer):
         
         return trajectory
     
-    def _play_episode(self, max_steps: int = 1000) -> Tuple[float, int]:
+    def play_episode(self, max_steps: int = 1000) -> Tuple[float, int]:
         """Play one episode and return (episode_reward, episode_length)."""
         trajectory = self._play_episode_trajectory()
         

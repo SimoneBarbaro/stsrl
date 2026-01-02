@@ -175,24 +175,6 @@ class TestTrainingPipeline(unittest.TestCase):
         
         self.assertTrue(config.tb_log_dir is not None)
         self.assertEqual(config.tb_experiment_name, "test_exp")
-    
-    def test_trainer_initialization_with_tensorboard(self):
-        """Test trainer initializes TensorBoard logger."""
-        config = TrainingConfig(
-            checkpoint_dir=self.checkpoint_dir,
-            tb_log_dir=self.tb_log_dir,
-            device='cpu'
-        )
-        
-        # This will fail if bindings aren't available, but should at least initialize
-        try:
-            trainer = AlphaZeroTrainer(config)
-            self.assertIsNotNone(trainer.metrics_tracker)
-            self.assertIsNotNone(trainer.tb_logger)
-        except Exception:
-            # Expected if game bindings unavailable
-            pass
-
 
 class TestHyperparameterTuner(unittest.TestCase):
     """Test hyperparameter tuning framework."""

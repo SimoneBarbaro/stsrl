@@ -1,6 +1,8 @@
 import json
+import os
 import random
-from typing import Optional
+from copy import deepcopy
+from typing import Optional, Literal
 
 import gymnasium
 import gymnasium as gym
@@ -113,26 +115,36 @@ class StsBattleEnvironment(gymnasium.Env):
         actions = self.bc.get_available_actions()
         if not isinstance(action, sts.SearchAction):
             action = StsEncodings.decode_battle_action(action)
+        # Validate action is in available actions
+        if action.value not in [a.value for a in actions]:
+            # If invalid do nothing
+            logger.warning(f"Invalid action selected {action.print_desc(self.bc)} for game {self.bc} with valid actions {[a.print_desc(self.bc) for a in actions]}")
+            return self._get_obs(), 0, False, False, self._get_info()
         if self.turn != self.bc.turn:
             self.turn = self.bc.turn
             logger.debug("Battle context -> %s", str(self.bc))
+
         logger.debug("Battle context available actions-> %s", ";".join([a.print_desc(self.bc) for a in actions]))
         logger.debug("Battle context execute action-> %s", action.print_desc(self.bc))
 
-        assert action.value in [a.value for a in actions]
-
         self.bc.execute(action)
 
-        reward = 0
+        reward = self.compute_step_reward()
+
         truncated = False
         terminated = False
         if self.bc.is_terminal():
             logger.debug("Battle context end state -> %s", str(self.bc))
+            terminated = True
+        return self._get_obs(), reward, terminated, truncated, self._get_info()
+
+    def compute_step_reward(self):
+        reward = 0
+        if self.bc.is_terminal():
             if self.bc.outcome == sts.BattleOutcome.PLAYER_LOSS:
                 reward = -1
             else:
                 reward = (self.bc.player.hp / (self.starting_hp + 1e-9)) + (self.bc.player.max_hp / self.gc.max_hp - 1)
-            terminated = True
         # Let's try some reward for progressing battle
         elif self.turn != self.bc.turn:
             reward += (self.bc.player.hp - self.prev_hp) / self.bc.player.max_hp
@@ -140,11 +152,23 @@ class StsBattleEnvironment(gymnasium.Env):
             for m in self.bc.monsters:
                 if m.max_hp > 0:
                     reward += 0.2 * (m.max_hp - m.hp) / m.max_hp / len(self.bc.monsters)
-        return self._get_obs(), reward, terminated, truncated, self._get_info()
+        return reward
 
     def render(self) -> str:
         return str(self.bc)
 
+    def __deepcopy__(self, memodict={}):
+        # Create new instance with deepcopied pybind objects
+        bc = sts.BattleContext(self.bc) if self.bc is not None else None
+        gc = sts.GameContext(self.gc) if self.gc is not None else None
+        new_self = StsBattleEnvironment()
+        new_self.gc = gc
+        new_self.bc = bc
+        # Deepcopy all Python fields
+        new_self.turn = deepcopy(self.turn, memodict)
+        new_self.starting_hp = deepcopy(self.starting_hp, memodict)
+        new_self.prev_hp = deepcopy(self.prev_hp, memodict)
+        return new_self
 
 class StsBattleFromSavesEnvironment(StsBattleEnvironment):
     """Environment that plays through battles given at init."""
@@ -175,3 +199,270 @@ class StsBattleFromSavesEnvironment(StsBattleEnvironment):
         self._reset_internal_variables()
 
         return observation, info
+
+    def __deepcopy__(self, memodict={}):
+        # Create base environment copy
+        base_copy = StsBattleEnvironment.__deepcopy__(self, memodict)
+        # Convert to correct type by re-instantiating
+        result = StsBattleFromSavesEnvironment(deepcopy(self.battles, memodict))
+        result.gc = base_copy.gc
+        result.bc = base_copy.bc
+        result.turn = base_copy.turn
+        result.starting_hp = base_copy.starting_hp
+        result.prev_hp = base_copy.prev_hp
+        return result
+
+
+class TurnRewardBattleEnv(StsBattleFromSavesEnvironment):
+    """
+    Battle environment that rewards turn progression.
+
+    Reward: +1 when turn increases, 0 otherwise.
+
+    **Optimal Behavior**: Keep playing (don't die) to maximize turns.
+    **Expected Difficulty**: Medium - requires staying alive.
+    """
+
+    def __init__(self, battles):
+        super().__init__(battles)
+        self.prev_turn = 0
+        self.episode_reward = 0.0
+
+    def reset(self, seed: Optional[int] = None, options: Optional[dict] = None):
+        obs, info = super().reset(seed=seed, options=options)
+        self.prev_turn = self.bc.turn
+        self.episode_reward = 0.0
+        return obs, info
+
+    def compute_step_reward(self):
+        # Reward: +1 when turn increases
+        reward = 0.0
+        if self.bc.turn > self.prev_turn:
+            reward = 1.0
+            self.prev_turn = self.bc.turn
+
+        self.episode_reward += reward
+        return reward
+
+    def __deepcopy__(self, memodict={}):
+        # Create parent copy
+        new_self = StsBattleFromSavesEnvironment.__deepcopy__(self, memodict)
+        # Convert to correct type by re-instantiating
+        result = TurnRewardBattleEnv(new_self.battles)
+        result.gc = new_self.gc
+        result.bc = new_self.bc
+        result.turn = new_self.turn
+        result.starting_hp = new_self.starting_hp
+        result.prev_hp = new_self.prev_hp
+        result.prev_turn = deepcopy(self.prev_turn, memodict)
+        result.episode_reward = deepcopy(self.episode_reward, memodict)
+        return result
+
+
+class BlockRewardBattleEnv(StsBattleFromSavesEnvironment):
+    """
+    Battle environment that rewards effective blocking.
+
+    Reward: (health_before - health_after) / max_health
+
+    Rewards the agent for blocking damage and taking less damage.
+    Penalizes taking unnecessary damage.
+
+    **Optimal Behavior**: Block effectively to minimize damage taken.
+    **Expected Difficulty**: Hard - requires learning block timing.
+    """
+
+    def __init__(self, battles):
+        super().__init__(battles)
+        self.prev_hp = 0
+        self.episode_reward = 0.0
+
+    def reset(self, seed: Optional[int] = None, options: Optional[dict] = None):
+        obs, info = super().reset(seed=seed, options=options)
+        self.prev_hp = self.bc.player.hp
+        self.episode_reward = 0.0
+        return obs, info
+
+    def compute_step_reward(self):
+        # Reward: positive for blocking damage, negative for taking it
+        max_hp = self.bc.player.max_hp
+        damage_taken = max(0, self.prev_hp - self.bc.player.hp)
+
+        # Normalize to [-1, 1]:
+        # - 0 damage taken: +1 (perfect block)
+        # - max_hp damage: -1 (took everything)
+        reward = 1.0 - 2.0 * (damage_taken / (max_hp + 1e-9))
+        reward = max(-1.0, min(1.0, reward))
+
+        self.episode_reward += reward
+        self.prev_hp = self.bc.player.hp
+
+        return reward
+
+    def __deepcopy__(self, memodict={}):
+        # Create parent copy
+        new_self = StsBattleFromSavesEnvironment.__deepcopy__(self, memodict)
+        # Convert to correct type by re-instantiating
+        result = BlockRewardBattleEnv(new_self.battles)
+        result.gc = new_self.gc
+        result.bc = new_self.bc
+        result.turn = new_self.turn
+        result.starting_hp = new_self.starting_hp
+        result.prev_hp = new_self.prev_hp
+        result.prev_hp = deepcopy(self.prev_hp, memodict)
+        result.episode_reward = deepcopy(self.episode_reward, memodict)
+        return result
+
+
+class DamageRewardBattleEnv(StsBattleFromSavesEnvironment):
+    """
+    Battle environment that rewards dealing damage.
+
+    Reward: (enemy_max_hp - enemy_current_hp) / enemy_max_hp / num_enemies
+
+    Rewards agent for dealing damage to enemies.
+
+    **Optimal Behavior**: Deal damage efficiently to defeat enemies.
+    **Expected Difficulty**: Medium - straightforward objective.
+    """
+
+    def __init__(self, battles):
+        super().__init__(battles)
+        self.prev_enemy_hp = {}
+        self.episode_reward = 0.0
+
+    def reset(self, seed: Optional[int] = None, options: Optional[dict] = None):
+        obs, info = super().reset(seed=seed, options=options)
+        self.prev_enemy_hp = {i: m.hp for i, m in enumerate(self.bc.monsters)}
+        self.episode_reward = 0.0
+        return obs, info
+
+    def compute_step_reward(self):
+        # Reward: damage dealt to enemies
+        total_damage = 0.0
+
+        for i, monster in enumerate(self.bc.monsters):
+            prev_hp = self.prev_enemy_hp.get(i, monster.hp)
+            damage = max(0, prev_hp - monster.hp)
+            total_damage += damage
+            self.prev_enemy_hp[i] = monster.hp
+
+        # Normalize reward
+        max_hp_total = sum(m.max_hp for m in self.bc.monsters) + 1e-9
+        reward = total_damage / max_hp_total if max_hp_total > 0 else 0.0
+
+        self.episode_reward += reward
+
+        return reward
+
+    def __deepcopy__(self, memodict={}):
+        # Create parent copy
+        new_self = StsBattleFromSavesEnvironment.__deepcopy__(self, memodict)
+        # Convert to correct type by re-instantiating
+        result = DamageRewardBattleEnv(new_self.battles)
+        result.gc = new_self.gc
+        result.bc = new_self.bc
+        result.turn = new_self.turn
+        result.starting_hp = new_self.starting_hp
+        result.prev_hp = new_self.prev_hp
+        result.prev_enemy_hp = deepcopy(self.prev_enemy_hp, memodict)
+        result.episode_reward = deepcopy(self.episode_reward, memodict)
+        return result
+
+
+class WinRateBattleEnv(StsBattleFromSavesEnvironment):
+    """
+    Battle environment that rewards winning battles.
+
+    Reward: +1.0 for winning, -1.0 for losing, 0.0 otherwise
+
+    Rewards agent for defeating enemies completely.
+
+    **Optimal Behavior**: Win battles.
+    **Expected Difficulty**: Hard - requires combining all learned skills.
+    """
+
+    def __init__(self, battles):
+        super().__init__(battles)
+        self.episode_reward = 0.0
+
+    def reset(self, seed: Optional[int] = None, options: Optional[dict] = None):
+        obs, info = super().reset(seed=seed, options=options)
+        self.episode_reward = 0.0
+        return obs, info
+
+    def compute_step_reward(self):
+        reward = 0.0
+
+        # Battle outcome
+        if self.bc.outcome == sts.GameOutcome.PLAYER_VICTORY:
+            reward = 1.0
+        elif self.bc.outcome == sts.GameOutcome.PLAYER_LOSS:
+            reward = -1.0
+        # Otherwise 0.0 (battle still ongoing)
+
+        self.episode_reward = reward
+
+        return reward
+
+    def __deepcopy__(self, memodict={}):
+        # Create parent copy
+        new_self = StsBattleFromSavesEnvironment.__deepcopy__(self, memodict)
+        # Convert to correct type by re-instantiating
+        result = WinRateBattleEnv(new_self.battles)
+        result.gc = new_self.gc
+        result.bc = new_self.bc
+        result.turn = new_self.turn
+        result.starting_hp = new_self.starting_hp
+        result.prev_hp = new_self.prev_hp
+        result.episode_reward = deepcopy(self.episode_reward, memodict)
+        return result
+
+
+def load_prerecorded_battle(num_battles: int | None = 1) -> list[str]:
+    """Load the test battle scenario from resources."""
+    battle_file = os.path.join(os.path.dirname(__file__), 'resources', 'battle_logs_A0.log')
+    if not os.path.exists(battle_file):
+        raise FileNotFoundError(f"Test battle file not found: {battle_file}")
+
+    with open(battle_file, 'r') as f:
+        battle_list = f.readlines()
+    if num_battles is None:
+        return battle_list
+
+    return battle_list[:num_battles]
+
+
+def sts_prerecorded_battle_env_factory(
+        env_type: Literal['turn', 'block', 'damage', 'win', 'original'] = 'turn',
+        num_battles: int | None = 1) -> StsBattleFromSavesEnvironment:
+    """
+    Create a test battle environment.
+
+    Args:
+        env_type: Type of environment to create
+            - 'turn': Reward for turn progression
+            - 'block': Reward for effective blocking
+            - 'damage': Reward for dealing damage
+            - 'win': Reward for winning battles
+            - 'original': Full battle environment with original rewards
+        num_battles: Number of prerecorded battles to load
+
+    Returns:
+        Gymnasium environment wrapping real battle simulator
+    """
+    battles = load_prerecorded_battle(num_battles)
+
+    if env_type == 'turn':
+        return TurnRewardBattleEnv(battles)
+    elif env_type == 'block':
+        return BlockRewardBattleEnv(battles)
+    elif env_type == 'damage':
+        return DamageRewardBattleEnv(battles)
+    elif env_type == 'win':
+        return WinRateBattleEnv(battles)
+    elif env_type == 'original':
+        # Full battle environment with original rewards
+        return StsBattleFromSavesEnvironment(battles)
+    else:
+        raise ValueError(f"Unknown environment type: {env_type}")

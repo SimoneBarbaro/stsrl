@@ -9,7 +9,7 @@ import numpy as np
 import torch
 import logging
 
-from stsrl.environments.battle_test_envs import create_test_battle_env
+from environments.battle_env import sts_prerecorded_battle_env_factory
 from stsrl.trainer.simple_alpha_zero import SimpleAlphaZeroTrainer, SimpleTrajectoryStep
 
 logger = logging.getLogger(__name__)
@@ -20,7 +20,7 @@ class TestRealBattleEnvironments:
     
     def test_turn_reward_env_basic(self):
         """Test that turn reward environment works correctly."""
-        env = create_test_battle_env('turn')
+        env = sts_prerecorded_battle_env_factory('turn')
         obs, info = env.reset()
         
         # Check observation format
@@ -42,7 +42,7 @@ class TestRealBattleEnvironments:
     
     def test_block_reward_env_basic(self):
         """Test that block reward environment works correctly."""
-        env = create_test_battle_env('block')
+        env = sts_prerecorded_battle_env_factory('block')
         obs, info = env.reset()
         
         legal_actions = np.where(obs['action_mask'])[0]
@@ -57,7 +57,7 @@ class TestRealBattleEnvironments:
     
     def test_turn_reward_episode(self):
         """Test that we can run complete episodes on turn reward env."""
-        env = create_test_battle_env('turn')
+        env = sts_prerecorded_battle_env_factory('turn')
         
         total_reward = 0.0
         for episode in range(3):
@@ -87,7 +87,7 @@ class TestRealBattleEnvironments:
     
     def test_block_reward_episode(self):
         """Test that we can run complete episodes on block reward env."""
-        env = create_test_battle_env('block')
+        env = sts_prerecorded_battle_env_factory('block')
         
         for episode in range(2):
             obs, info = env.reset()
@@ -111,7 +111,7 @@ class TestRealBattleEnvironments:
     
     def test_turn_reward_with_mcts(self):
         """Test basic network training on turn reward environment."""
-        env = create_test_battle_env('turn')
+        env = sts_prerecorded_battle_env_factory('turn')
         state_shape = env.observation_space['observations'].shape
         
         trainer = SimpleAlphaZeroTrainer(
@@ -166,7 +166,7 @@ class TestRealBattleEnvironments:
     
     def test_block_reward_with_mcts(self):
         """Test basic network training on block reward environment."""
-        env = create_test_battle_env('block')
+        env = sts_prerecorded_battle_env_factory('block')
         state_shape = env.observation_space['observations'].shape
         
         trainer = SimpleAlphaZeroTrainer(
@@ -216,7 +216,7 @@ class TestRealBattleWithWarmStart:
     
     def test_turn_reward_with_warm_start(self):
         """Test warm-starting on turn reward environment."""
-        env = create_test_battle_env('turn')
+        env = sts_prerecorded_battle_env_factory('turn')
         state_shape = env.observation_space['observations'].shape
         
         trainer = SimpleAlphaZeroTrainer(
