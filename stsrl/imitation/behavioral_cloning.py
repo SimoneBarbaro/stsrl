@@ -120,6 +120,8 @@ class BehavioralCloningPolicy(nn.Module):
     
     def get_action_probabilities(self, state: torch.Tensor) -> torch.Tensor:
         """Get softmax probabilities for actions."""
+        # Move state to same device as model
+        state = state.to(next(self.parameters()).device)
         logits = self.forward(state)
         return torch.softmax(logits, dim=-1)
     
@@ -133,9 +135,9 @@ class BehavioralCloningPolicy(nn.Module):
             probs = self.get_action_probabilities(state)
             
             if deterministic:
-                action = probs.argmax(dim=-1).item()
+                action = probs.argmax(dim=-1)[0].item()
             else:
-                action = torch.multinomial(probs, 1).item()
+                action = torch.multinomial(probs, 1)[0].item()
         
         return action
 
@@ -320,7 +322,7 @@ class GameLogLoader:
     def split_dataset(pairs: List[GameStateActionPair], 
                      train_ratio: float = 0.8) -> Tuple[List, List]:
         """Split into train and validation."""
-        split_idx = int(len(pairs) * train_ratio)
+        split_idx = max(1, int(len(pairs) * train_ratio))  # Ensure at least 1 item in training
         return pairs[:split_idx], pairs[split_idx:]
 
 

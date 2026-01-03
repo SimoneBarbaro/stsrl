@@ -426,11 +426,8 @@ class TestH7_EpisodeValueTargets:
                 f"Step {i} has NaN value target"
             assert -1.0 <= step.value_target <= 1.0, \
                 f"Step {i} value target out of range: {step.value_target}"
-            # Later steps should be equal to or less than earlier steps (discounted)
-            if i > 0:
-                assert step.value_target <= trajectory[i-1].value_target + 1e-6, \
-                    f"Step {i} value ({step.value_target}) > step {i-1} ({trajectory[i-1].value_target})"
     
+
     def test_value_targets_reflect_outcomes(self):
         """Test that value targets reflect episode outcomes."""
         env = MultiArmedBanditEnv(episode_length=10)

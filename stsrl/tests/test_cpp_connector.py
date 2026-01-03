@@ -3,13 +3,13 @@ import json
 import logging
 import os
 import time
+import pytest
 
 import numpy as np
 import stsrl.slaythespire as sts
 
 from stsrl.game_encoding import StsEncodings
 from stsrl.mcts.battle_scrum import BattleScumSearcher2
-from stsrl.mcts.mcts import MCTS
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(encoding='utf-8', level=logging.DEBUG, filemode="w")
@@ -64,18 +64,8 @@ def main():
 
         print(f"CPP time: {cpp_end - cpp_start}; Python time: {searcher_end - searcher_start}")
 
-        bc = sts.BattleContext()
-        bc.init_from_json(gc, json.dumps(game_state))
-        mctsSearcher = MCTS()
-        mctsSearcher.reset()
-        mctsSearcher.set_root(bc)
-
-        searcher_start = time.time()
-        mctsSearcher.search(num_simulations)
-        searcher_end = time.time()
-        print(f"python agent found: {mctsSearcher.best_action().print_desc(bc)}")
+        # TODO run alpha start and get time
         print(f"CPP time: {cpp_end - cpp_start}; Python time: {searcher_end - searcher_start}")
-
 
 if __name__ == "__main__":
     main()
