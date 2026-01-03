@@ -433,8 +433,186 @@ def load_prerecorded_battle(num_battles: int | None = 1) -> list[str]:
     return battle_list[:num_battles]
 
 
+class WinBlockHybridEnv(StsBattleFromSavesEnvironment):
+    """
+    Battle environment combining win and block rewards.
+
+    Reward: 0.7 * win_signal + 0.3 * block_reward
+
+    This reduces sparsity of pure win-only rewards by incorporating block signals.
+    """
+
+    def __init__(self, battles):
+        super().__init__(battles)
+        self.prev_hp = 0
+        self.episode_reward = 0.0
+
+    def reset(self, seed: Optional[int] = None, options: Optional[dict] = None):
+        obs, info = super().reset(seed=seed, options=options)
+        self.prev_hp = self.bc.player.hp
+        self.episode_reward = 0.0
+        return obs, info
+
+    def compute_step_reward(self):
+        # Block component: reward effective blocking
+        max_hp = self.bc.player.max_hp
+        damage_taken = max(0, self.prev_hp - self.bc.player.hp)
+        block_reward = 1.0 - 2.0 * (damage_taken / (max_hp + 1e-9))
+        block_reward = max(-1.0, min(1.0, block_reward))
+
+        self.prev_hp = self.bc.player.hp
+
+        # Win component: reward winning, penalize losing
+        win_reward = 0.0
+        if self.bc.outcome == sts.GameOutcome.PLAYER_VICTORY:
+            win_reward = 1.0
+        elif self.bc.outcome == sts.GameOutcome.PLAYER_LOSS:
+            win_reward = -1.0
+
+        # Combine: prioritize wins but use block as intermediate signal
+        reward = 0.7 * win_reward + 0.3 * block_reward
+        self.episode_reward += reward
+
+        return reward
+
+    def __deepcopy__(self, memodict={}):
+        new_self = StsBattleFromSavesEnvironment.__deepcopy__(self, memodict)
+        result = WinBlockHybridEnv(new_self.battles)
+        result.gc = new_self.gc
+        result.bc = new_self.bc
+        result.turn = new_self.turn
+        result.starting_hp = new_self.starting_hp
+        result.prev_hp = deepcopy(self.prev_hp, memodict)
+        result.episode_reward = deepcopy(self.episode_reward, memodict)
+        return result
+
+
+class WinDamageHybridEnv(StsBattleFromSavesEnvironment):
+    """
+    Battle environment combining win and damage rewards.
+
+    Reward: 0.7 * win_signal + 0.3 * damage_reward
+
+    This reduces sparsity of pure win-only rewards by incorporating damage signals.
+    """
+
+    def __init__(self, battles):
+        super().__init__(battles)
+        self.prev_enemy_hp = {}
+        self.episode_reward = 0.0
+
+    def reset(self, seed: Optional[int] = None, options: Optional[dict] = None):
+        obs, info = super().reset(seed=seed, options=options)
+        self.prev_enemy_hp = {i: m.hp for i, m in enumerate(self.bc.monsters)}
+        self.episode_reward = 0.0
+        return obs, info
+
+    def compute_step_reward(self):
+        # Damage component: reward dealing damage
+        total_damage = 0.0
+        for i, monster in enumerate(self.bc.monsters):
+            prev_hp = self.prev_enemy_hp.get(i, monster.hp)
+            damage = max(0, prev_hp - monster.hp)
+            total_damage += damage
+            self.prev_enemy_hp[i] = monster.hp
+
+        max_hp_total = sum(m.max_hp for m in self.bc.monsters) + 1e-9
+        damage_reward = total_damage / max_hp_total if max_hp_total > 0 else 0.0
+
+        # Win component: reward winning, penalize losing
+        win_reward = 0.0
+        if self.bc.outcome == sts.GameOutcome.PLAYER_VICTORY:
+            win_reward = 1.0
+        elif self.bc.outcome == sts.GameOutcome.PLAYER_LOSS:
+            win_reward = -1.0
+
+        # Combine: prioritize wins but use damage as intermediate signal
+        reward = 0.7 * win_reward + 0.3 * damage_reward
+        self.episode_reward += reward
+
+        return reward
+
+    def __deepcopy__(self, memodict={}):
+        new_self = StsBattleFromSavesEnvironment.__deepcopy__(self, memodict)
+        result = WinDamageHybridEnv(new_self.battles)
+        result.gc = new_self.gc
+        result.bc = new_self.bc
+        result.turn = new_self.turn
+        result.starting_hp = new_self.starting_hp
+        result.prev_enemy_hp = deepcopy(self.prev_enemy_hp, memodict)
+        result.episode_reward = deepcopy(self.episode_reward, memodict)
+        return result
+
+
+class WinBlockDamageHybridEnv(StsBattleFromSavesEnvironment):
+    """
+    Battle environment combining win, block, and damage rewards.
+
+    Reward: 0.7 * win_signal + 0.15 * block_reward + 0.15 * damage_reward
+
+    Balanced hybrid approach incorporating all three signals.
+    """
+
+    def __init__(self, battles):
+        super().__init__(battles)
+        self.prev_hp = 0
+        self.prev_enemy_hp = {}
+        self.episode_reward = 0.0
+
+    def reset(self, seed: Optional[int] = None, options: Optional[dict] = None):
+        obs, info = super().reset(seed=seed, options=options)
+        self.prev_hp = self.bc.player.hp
+        self.prev_enemy_hp = {i: m.hp for i, m in enumerate(self.bc.monsters)}
+        self.episode_reward = 0.0
+        return obs, info
+
+    def compute_step_reward(self):
+        # Block component
+        max_hp = self.bc.player.max_hp
+        damage_taken = max(0, self.prev_hp - self.bc.player.hp)
+        block_reward = 1.0 - 2.0 * (damage_taken / (max_hp + 1e-9))
+        block_reward = max(-1.0, min(1.0, block_reward))
+        self.prev_hp = self.bc.player.hp
+
+        # Damage component
+        total_damage = 0.0
+        for i, monster in enumerate(self.bc.monsters):
+            prev_hp = self.prev_enemy_hp.get(i, monster.hp)
+            damage = max(0, prev_hp - monster.hp)
+            total_damage += damage
+            self.prev_enemy_hp[i] = monster.hp
+
+        max_hp_total = sum(m.max_hp for m in self.bc.monsters) + 1e-9
+        damage_reward = total_damage / max_hp_total if max_hp_total > 0 else 0.0
+
+        # Win component
+        win_reward = 0.0
+        if self.bc.outcome == sts.GameOutcome.PLAYER_VICTORY:
+            win_reward = 1.0
+        elif self.bc.outcome == sts.GameOutcome.PLAYER_LOSS:
+            win_reward = -1.0
+
+        # Balanced combination
+        reward = 0.7 * win_reward + 0.15 * block_reward + 0.15 * damage_reward
+        self.episode_reward += reward
+
+        return reward
+
+    def __deepcopy__(self, memodict={}):
+        new_self = StsBattleFromSavesEnvironment.__deepcopy__(self, memodict)
+        result = WinBlockDamageHybridEnv(new_self.battles)
+        result.gc = new_self.gc
+        result.bc = new_self.bc
+        result.turn = new_self.turn
+        result.starting_hp = new_self.starting_hp
+        result.prev_hp = deepcopy(self.prev_hp, memodict)
+        result.prev_enemy_hp = deepcopy(self.prev_enemy_hp, memodict)
+        result.episode_reward = deepcopy(self.episode_reward, memodict)
+        return result
+
+
 def sts_prerecorded_battle_env_factory(
-        env_type: Literal['turn', 'block', 'damage', 'win', 'original'] = 'turn',
+        env_type: Literal['turn', 'block', 'damage', 'win', 'win_block', 'win_damage', 'win_block_damage', 'original'] = 'turn',
         num_battles: int | None = 1) -> StsBattleFromSavesEnvironment:
     """
     Create a test battle environment.
@@ -445,12 +623,16 @@ def sts_prerecorded_battle_env_factory(
             - 'block': Reward for effective blocking
             - 'damage': Reward for dealing damage
             - 'win': Reward for winning battles
+            - 'win_block': 0.7*win + 0.3*block (hybrid, less sparse)
+            - 'win_damage': 0.7*win + 0.3*damage (hybrid, less sparse)
+            - 'win_block_damage': 0.7*win + 0.15*block + 0.15*damage (balanced)
             - 'original': Full battle environment with original rewards
         num_battles: Number of prerecorded battles to load
 
     Returns:
         Gymnasium environment wrapping real battle simulator
     """
+
     battles = load_prerecorded_battle(num_battles)
 
     if env_type == 'turn':
@@ -461,6 +643,12 @@ def sts_prerecorded_battle_env_factory(
         return DamageRewardBattleEnv(battles)
     elif env_type == 'win':
         return WinRateBattleEnv(battles)
+    elif env_type == 'win_block':
+        return WinBlockHybridEnv(battles)
+    elif env_type == 'win_damage':
+        return WinDamageHybridEnv(battles)
+    elif env_type == 'win_block_damage':
+        return WinBlockDamageHybridEnv(battles)
     elif env_type == 'original':
         # Full battle environment with original rewards
         return StsBattleFromSavesEnvironment(battles)

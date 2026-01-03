@@ -149,12 +149,16 @@ class CurriculumPhaseTrainer:
         logger.info("Creating trainer...")
         device = 'cuda' if torch.cuda.is_available() else 'cpu'
         logger.info(f"Using device: {device}")
+        
+        learning_rate = 1e-3
+        hidden_size = 128
+        
         trainer = SimpleAlphaZeroTrainer(
             env=self.env,
             num_actions=num_actions,
             state_shape=state_shape,
-            hidden_size=128,
-            learning_rate=1e-3,
+            hidden_size=hidden_size,
+            learning_rate=learning_rate,
             device=device
         )
 
@@ -174,17 +178,22 @@ class CurriculumPhaseTrainer:
         logger.info("Starting training loop...")
         logger.info("")
 
-        # Log hyperparameters to TensorBoard
+        # Log hyperparameters to TensorBoard (phase-specific)
         hyperparams = {
-            "learning_rate": 1e-3,
-            "hidden_size": 128,
+            "learning_rate": learning_rate,
+            "hidden_size": hidden_size,
             "batch_size": 32,
             **self.config
         }
         self.writer.add_hparams(hyperparams, {})
+        
+        # Log hyperparameters as scalars (for easy viewing in phase comparison)
+        self.writer.add_scalar(f"phase_{self.phase_num}/learning_rate", learning_rate, 0)
+        self.writer.add_scalar(f"phase_{self.phase_num}/hidden_size", hidden_size, 0)
 
         # Training loop
         episode_rewards = []
+        episode_lengths = []
         episode = 0
 
         while episode < self.max_episodes:
@@ -193,30 +202,48 @@ class CurriculumPhaseTrainer:
             # Play episode
             reward, length = trainer.play_episode()
             episode_rewards.append(reward)
+            episode_lengths.append(length)
 
-            # Log to TensorBoard
-            self.writer.add_scalar("episode/reward", reward, episode)
-            self.writer.add_scalar("episode/length", length, episode)
-
-            # Log moving average (last 10 episodes)
+            # Log to TensorBoard with phase-specific namespace
+            phase_key = f"phase_{self.phase_num}"
+            
+            # Individual episode metrics
+            self.writer.add_scalar(f"{phase_key}/episode_reward", reward, episode)
+            self.writer.add_scalar(f"{phase_key}/episode_length", length, episode)
+            
+            # Cumulative metrics
+            self.writer.add_scalar(f"{phase_key}/cumulative_reward", sum(episode_rewards), episode)
+            
+            # Moving averages
             if len(episode_rewards) >= 10:
-                avg_10 = np.mean(episode_rewards[-10:])
-                self.writer.add_scalar("episode/avg_reward_10", avg_10, episode)
+                avg_10_reward = np.mean(episode_rewards[-10:])
+                avg_10_length = np.mean(episode_lengths[-10:])
+                self.writer.add_scalar(f"{phase_key}/avg_reward_10", avg_10_reward, episode)
+                self.writer.add_scalar(f"{phase_key}/avg_length_10", avg_10_length, episode)
+            
+            # Running statistics
+            self.writer.add_scalar(f"{phase_key}/running_avg_reward", 
+                                 np.mean(episode_rewards), episode)
+            self.writer.add_scalar(f"{phase_key}/running_avg_length", 
+                                 np.mean(episode_lengths), episode)
+            self.writer.add_scalar(f"{phase_key}/running_std_reward", 
+                                 np.std(episode_rewards), episode)
 
             # Periodic console output
             if episode % 10 == 0:
                 recent_rewards = episode_rewards[-10:]
                 avg_recent = np.mean(recent_rewards)
+                std_recent = np.std(recent_rewards)
 
                 logger.info(f"Episode {episode:3d} | "
                            f"reward={reward:7.3f} | "
                            f"length={length:3d} | "
-                           f"avg_10={avg_recent:7.3f}")
+                           f"avg_10={avg_recent:7.3f} +/- {std_recent:5.3f}")
 
                 # Check success criteria
                 if episode >= self.target_episodes and avg_recent >= self.success_threshold:
                     logger.info("")
-                    logger.info(f"✓ SUCCESS! Avg reward {avg_recent:.3f} >= {self.success_threshold:.3f}")
+                    logger.info(f"[OK] SUCCESS! Avg reward {avg_recent:.3f} >= {self.success_threshold:.3f}")
                     logger.info("")
                     break
 
@@ -227,16 +254,29 @@ class CurriculumPhaseTrainer:
         logger.info(f"Episodes: {len(episode_rewards)}")
         logger.info(f"Total reward: {np.sum(episode_rewards):.1f}")
         logger.info(f"Average reward: {np.mean(episode_rewards):.4f}")
+        logger.info(f"Std reward: {np.std(episode_rewards):.4f}")
         logger.info(f"Max reward: {np.max(episode_rewards):.4f}")
         logger.info(f"Min reward: {np.min(episode_rewards):.4f}")
+        logger.info(f"Avg length: {np.mean(episode_lengths):.1f}")
         logger.info(f"Experiment: {self.experiment_dir}")
         logger.info("")
 
-        # Log final metrics to TensorBoard
-        self.writer.add_scalar("phase/total_reward", np.sum(episode_rewards), self.phase_num)
-        self.writer.add_scalar("phase/avg_reward", np.mean(episode_rewards), self.phase_num)
-        self.writer.add_scalar("phase/max_reward", np.max(episode_rewards), self.phase_num)
-        self.writer.add_scalar("phase/episodes", len(episode_rewards), self.phase_num)
+        # Log final phase metrics to TensorBoard
+        phase_key = f"phase_{self.phase_num}"
+        self.writer.add_scalar(f"{phase_key}/final_total_reward", 
+                             np.sum(episode_rewards), 0)
+        self.writer.add_scalar(f"{phase_key}/final_avg_reward", 
+                             np.mean(episode_rewards), 0)
+        self.writer.add_scalar(f"{phase_key}/final_std_reward", 
+                             np.std(episode_rewards), 0)
+        self.writer.add_scalar(f"{phase_key}/final_max_reward", 
+                             np.max(episode_rewards), 0)
+        self.writer.add_scalar(f"{phase_key}/final_min_reward", 
+                             np.min(episode_rewards), 0)
+        self.writer.add_scalar(f"{phase_key}/final_avg_length", 
+                             np.mean(episode_lengths), 0)
+        self.writer.add_scalar(f"{phase_key}/episodes_completed", 
+                             len(episode_rewards), 0)
 
         # Save weights
         weights_path = self.checkpoint_dir / f"phase{self.phase_num}_weights.pt"

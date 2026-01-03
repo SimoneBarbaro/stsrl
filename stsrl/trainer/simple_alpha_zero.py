@@ -19,6 +19,7 @@ from copy import deepcopy
 from stsrl.trainer.base_trainer import BaseTrainer
 
 logger = logging.getLogger(__name__)
+logger.setLevel(logging.WARNING)  # Suppress debug logs
 
 
 @dataclass
@@ -225,17 +226,16 @@ class SimpleAlphaZeroMCTS:
                     action = np.random.choice(unexpanded_legal, p=priorities)
                     logger.debug(f"Depth {depth}: Selected action {action} with epsilon greedy at node {node.node_id}")
 
-            # If still no action found, sample from policy
+            # If still no action found, sample from legal actions only
             if action is None:
-                # First mask invalid actions
-                masked_policy = node.policy_prior.copy()
-                masked_policy[~action_mask] = 0.0
-                masked_policy = masked_policy / masked_policy.sum()
-                action = np.random.choice(
-                    self.num_actions,
-                    p=masked_policy
-                )
-                logger.debug(f"Depth {depth}: Selected action {action} by sampling policy at node {node.node_id}")
+                legal_actions = np.where(action_mask)[0]
+                if len(legal_actions) > 0:
+                    action = np.random.choice(legal_actions)
+                else:
+                    # Terminal node or all actions masked out
+                    logger.warning(f"No legal actions available at depth {depth}")
+                    break
+                logger.debug(f"Depth {depth}: Selected action {action} by random choice at node {node.node_id}")
             # Take action in environment
             next_obs, reward, terminated, truncated, info = env_copy.step(action)
             terminal = terminated or truncated
@@ -341,13 +341,10 @@ class SimpleAlphaZeroTrainer(BaseTrainer):
         self.optimizer = torch.optim.Adam(self.network.parameters(), lr=learning_rate)
         
         # MCTS
-        self.mcts = SimpleAlphaZeroMCTS(self.network, num_simulations=50, c_puct=1.4)
+        self.mcts = SimpleAlphaZeroMCTS(self.network, num_simulations=100, c_puct=1.4)
         
         # Replay buffer
         self.replay_buffer = deque(maxlen=10000)
-        
-        # MCTS
-        self.mcts = SimpleAlphaZeroMCTS(self.network, num_simulations=50, c_puct=1.4)
     
     def _play_episode_trajectory(self) -> List[SimpleTrajectoryStep]:
         """Play one episode and return trajectory (for testing)."""
