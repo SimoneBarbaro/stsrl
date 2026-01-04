@@ -18,18 +18,22 @@ import os
 import time
 from functools import partial
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Union
 
 import gymnasium as gym
 import ray
 from ray import tune, train
+from ray.air import session
 from ray.rllib.algorithms.algorithm import Algorithm
 from ray.rllib.algorithms.ppo import PPOConfig
 from ray.rllib.algorithms.ppo.ppo_catalog import PPOCatalog
 from ray.rllib.callbacks.callbacks import RLlibCallback
 from ray.rllib.core.models.configs import ModelConfig
 from ray.rllib.core.rl_module import RLModuleSpec
+from ray.rllib.env.base_env import BaseEnv
 from ray.rllib.examples.rl_modules.classes.action_masking_rlm import ActionMaskingTorchRLModule
+from ray.rllib.policy.policy import Policy
+from ray.rllib.utils.metrics.metrics_logger import MetricsLogger
 
 from stsrl.environments.battle_env import sts_prerecorded_battle_env_factory
 from stsrl.models.game_embeddings import StsEmbeddingModuleEncoderConfig
@@ -103,9 +107,6 @@ class PhaseConfig:
             "max_episodes": self.max_episodes,
         }
 
-
-
-
 def load_phases_from_json(json_path: str) -> List[PhaseConfig]:
     """Load curriculum phases from JSON file."""
     with open(json_path, "r") as f:
@@ -163,7 +164,6 @@ class CurriculumCallback(RLlibCallback):
 
         current_return = result.get("env_runners", {}).get("episode_return_mean", 0.0)
         episode_len_mean = result.get("env_runners", {}).get("episode_len_mean", 0.0)
-        #current_episodes = result.get("env_steps_sampled", 0)
         
         # Create phase-specific metric
         phase_prefix = f"phase_{current_phase.phase_num:02d}_{current_phase.phase_name.replace(' ', '_')}"
@@ -217,6 +217,51 @@ class CurriculumCallback(RLlibCallback):
                 )
             else:
                 result["curriculum_complete"] = False
+
+    def on_episode_end(
+            self,
+            *,
+            episode,
+            env_runner: Optional["EnvRunner"] = None,
+            metrics_logger: Optional[MetricsLogger] = None,
+            env: Optional[gym.Env] = None,
+            env_index: int = 0,
+            rl_module = None,
+            worker: Optional["EnvRunner"] = None,
+            base_env: Optional[BaseEnv] = None,
+            policies: Optional[Dict] = None,
+            **kwargs,
+    ) -> None:
+        """Log episode reward to phase-specific metrics."""
+        current_phase = self.phases[self.phase_idx]
+        
+        # Create phase-specific metric prefix
+        phase_prefix = f"phase_{current_phase.phase_num:02d}_{current_phase.phase_name.replace(' ', '_')}"
+        
+        # Get episode reward
+        episode_reward = episode.total_reward if hasattr(episode, 'total_reward') else episode.get_return()
+        
+        # Log to metrics logger if available (this writes to TensorBoard)
+        if metrics_logger is not None:
+            metrics_logger.log_value(
+                f"{phase_prefix}/episode_reward",
+                episode_reward,
+                window=None  # Don't use a window, log each episode individually
+            )
+        
+        # Also use algorithm logger if available
+        if hasattr(episode, '_dict') and 'env_runner' in dir(episode):
+            # Try to get algorithm from environment runner
+            try:
+                env_runner_obj = env_runner or worker
+                if env_runner_obj and hasattr(env_runner_obj, 'config') and hasattr(env_runner_obj.config, 'algorithm'):
+                    alg = env_runner_obj.config.algorithm
+                    if hasattr(alg, 'logger') and alg.logger:
+                        alg.logger.log({
+                            f"{phase_prefix}/episode_reward": episode_reward,
+                        })
+            except Exception:
+                pass  # Gracefully handle if algorithm is not accessible
 
     def _update_phase(self, algorithm: Algorithm, new_phase_idx: int) -> None:
         """Switch to a new phase and update environment."""
@@ -351,12 +396,12 @@ def main(args):
         .callbacks(CurriculumCallback)
     )
 
+    #config.build().train()
     # Create Tune config
     tune_config = tune.TuneConfig(
         trial_name_creator=lambda trial: f"{trial.trainable_name}_{trial.trial_id}",
         trial_dirname_creator=lambda trial: f"{trial.trial_id}",
     )
-
     # Create tuner
     tuner = tune.Tuner(
         "PPO",
