@@ -24,5 +24,9 @@ class BattleAgent(BaseAgent):
         if self.game.in_combat:
             action = self.searcher.best_action_sequence[0]
             return GameManager.get_comm_action_from_sts_action(self.game, action)
-        # No action outside combat for this agent
-        return None
+        return super()._pick_next_action()
+    def log_next_action(self) -> str:
+        if self.searcher.best_action_sequence and len(self.searcher.best_action_sequence) > 0:
+            action = self.searcher.best_action_sequence[0]
+            return f'"bits:"{action.value}, "action:"{action.print_desc(self.game.bc)}'
+        return ""

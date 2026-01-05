@@ -26,7 +26,14 @@ class BaseAgent(SimpleAgent):
         pass
 
     def _pick_next_action(self):
-        pass
+        return self.get_simple_next_action_in_game(self.game)
+
+    def log_next_action(self) -> str:
+        raise NotImplementedError("Abstract method")
+
+    def get_simple_next_action_in_game(self, game_state: GameManager):
+        """A way for subclasses to invoke the original implmementation of get next action in game from the SimpleAgent"""
+        return super().get_next_action_in_game(game_state)
 
     def get_next_action_in_game(self, game_state: GameManager):
         try:
@@ -41,7 +48,7 @@ class BaseAgent(SimpleAgent):
             return self._pick_next_action()
         except Exception as e:
             logger.exception(e, exc_info=True)
-            return super().get_next_action_in_game(game_state)
+            return self.get_simple_next_action_in_game(game_state)
 
     def get_next_action_out_of_game(self):
         raise NotImplementedError("Base Agent does not take actions out of game")
