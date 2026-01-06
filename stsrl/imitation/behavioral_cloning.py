@@ -9,11 +9,14 @@ import json
 import torch
 import torch.nn as nn
 import torch.optim as optim
+from stsrl.game_encoding import StsEncodings
 from torch.utils.data import Dataset, DataLoader
 from pathlib import Path
 from typing import List, Tuple, Dict, Optional
 import logging
 from tqdm import tqdm
+import stsrl.slaythespire as sts
+
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +30,12 @@ class GameStateActionPair:
             state_dict: Encoded game state from JSON
             action_idx: Index of executed action (0 to num_actions-1)
         """
-        self.state = state_dict
+        state_str = json.dumps(state_dict)
+        gc = sts.GameContext()
+        gc.init_from_json(state_str)
+        bc = sts.BattleContext()
+        bc.init_from_json(gc, state_str)
+        self.state = StsEncodings.encode_battle(gc, bc)
         self.action = action_idx
     
     @staticmethod
@@ -39,42 +47,20 @@ class GameStateActionPair:
 class GameLogDataset(Dataset):
     """PyTorch Dataset for game logs."""
     
-    def __init__(self, state_action_pairs: List[GameStateActionPair], 
-                 state_encoder: Optional[callable] = None):
+    def __init__(self, state_action_pairs: List[GameStateActionPair]):
         """
         Args:
             state_action_pairs: List of GameStateActionPair objects
-            state_encoder: Function to encode state dict to tensor
         """
         self.pairs = state_action_pairs
-        self.state_encoder = state_encoder or self._default_encoder
-    
+
     def __len__(self) -> int:
         return len(self.pairs)
     
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, int]:
         pair = self.pairs[idx]
-        state_tensor = self.state_encoder(pair.state)
         action = pair.action
-        return state_tensor, action
-    
-    @staticmethod
-    def _default_encoder(state_dict: Dict) -> torch.Tensor:
-        """Default encoder: flatten state dict to tensor."""
-        # Flatten all numeric values in the state dict
-        values = []
-        for v in state_dict.values():
-            if isinstance(v, (int, float)):
-                values.append(float(v))
-            elif isinstance(v, (list, tuple)):
-                values.extend([float(x) for x in v])
-            elif isinstance(v, dict):
-                # Recursively handle nested dicts
-                nested = GameLogDataset._default_encoder(v)
-                values.extend(nested.tolist())
-        
-        return torch.tensor(values, dtype=torch.float32)
-
+        return torch.tensor(pair.state), action
 
 class BehavioralCloningPolicy(nn.Module):
     """Neural network policy trained via behavioral cloning."""
@@ -286,25 +272,30 @@ class GameLogLoader:
     @staticmethod
     def load_from_json(log_file: Path) -> List[GameStateActionPair]:
         """
-        Load state-action pairs from JSON log file.
+        Load state-action pairs from log file.
         
         Expected JSON format:
-        [
           {"state": {...}, "action_idx": 0},
           {"state": {...}, "action_idx": 2},
           ...
-        ]
         """
         with open(log_file, 'r') as f:
-            data = json.load(f)
+            lines = f.readlines()
+            #data = json.load(f)
         
         pairs = []
-        for entry in data:
-            pair = GameStateActionPair.from_log_entry(
-                state_dict=entry['state'],
-                action_idx=entry['action_idx']
-            )
-            pairs.append(pair)
+        for line in lines:
+            try:
+                entry = json.loads(line)
+                if "combat_state" not in line:
+                    continue
+                pair = GameStateActionPair.from_log_entry(
+                    state_dict=entry['state'],
+                    action_idx=entry['action_idx']
+                )
+                pairs.append(pair)
+            except Exception as e:
+                logger.error(f"Failed to load line {line} with error {e}", exc_info=e)
         
         return pairs
     
@@ -324,27 +315,3 @@ class GameLogLoader:
         """Split into train and validation."""
         split_idx = max(1, int(len(pairs) * train_ratio))  # Ensure at least 1 item in training
         return pairs[:split_idx], pairs[split_idx:]
-
-
-if __name__ == "__main__":
-    # Example usage
-    logging.basicConfig(level=logging.INFO)
-    
-    # Create dummy data
-    dummy_pairs = [
-        GameStateActionPair({f'feature_{i}': i for i in range(100)}, 
-                          i % 10)
-        for i in range(1000)
-    ]
-    
-    # Create dataset and dataloader
-    dataset = GameLogDataset(dummy_pairs)
-    dataloader = DataLoader(dataset, batch_size=32, shuffle=True)
-    
-    # Create policy and trainer
-    policy = BehavioralCloningPolicy(state_dim=100, action_dim=10)
-    trainer = BehavioralCloningTrainer(policy, learning_rate=1e-3)
-    
-    # Train
-    results = trainer.train(dataloader, num_epochs=5)
-    print(results)

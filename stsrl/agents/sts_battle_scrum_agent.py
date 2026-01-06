@@ -1,4 +1,5 @@
 """Agent to convert a battle scrum searcher into actions processable by the Communicator mod"""
+from game_encoding import StsEncodings
 from stsrl.agents.base_sts_agent import BaseAgent
 from stsrl.controller.game_manager import GameManager
 import stsrl.slaythespire as sts
@@ -21,12 +22,12 @@ class BattleAgent(BaseAgent):
         self.searcher.search(self.num_simulations)
 
     def _pick_next_action(self):
-        if self.game.in_combat:
+        if self.game.in_combat and self.game.bc.outcome == sts.BattleOutcome.UNDECIDED:
             action = self.searcher.best_action_sequence[0]
             return GameManager.get_comm_action_from_sts_action(self.game, action)
         return super()._pick_next_action()
     def log_next_action(self) -> str:
         if self.searcher.best_action_sequence and len(self.searcher.best_action_sequence) > 0:
             action = self.searcher.best_action_sequence[0]
-            return f'"bits:"{action.value}, "action:"{action.print_desc(self.game.bc)}'
+            return f'"action_idx":{StsEncodings.encode_battle_action(action)}, "action":"{action.print_desc(self.game.bc)}"'
         return ""

@@ -17,7 +17,7 @@ class BaseAgent(SimpleAgent):
 
     def handle_error(self, error):
         logger.exception(f"Error from communication mod: {error}", exc_info=True)
-        # super().handle_error(error)
+        super().handle_error(error)
 
     def _process_combat_state(self):
         pass

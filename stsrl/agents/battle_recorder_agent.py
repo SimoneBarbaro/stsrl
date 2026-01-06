@@ -3,7 +3,6 @@ import logging
 
 from stsrl.controller.game_manager import print_action
 from stsrl.agents.base_sts_agent import BaseAgent
-from spirecomm.ai.agent import SimpleAgent
 
 
 logger = logging.getLogger(__name__)
@@ -21,7 +20,7 @@ class ImitationLoggerAgent(BaseAgent):
         action = self.real_agent.get_next_action_in_game(self.game)
         try:
             with open(self.log_file, "a") as f:
-                f.write("{"  + f'state: {self.game.json_state}, action: {print_action(action)}, {self.real_agent.log_next_action()}' + '}\n')
+                f.write("{"  + f'"state": {self.game.json_state}, "comm_action": "{print_action(action)}", {self.real_agent.log_next_action()}' + '}\n')
         except Exception as e:
             logger.error(f"Error logging action: {e}")
         return action
