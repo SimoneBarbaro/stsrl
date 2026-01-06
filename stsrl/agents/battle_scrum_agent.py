@@ -15,7 +15,7 @@ class BattleScrumAgent(BaseAgent):
         self.searcher: BattleScumSearcher2 = None
 
     def _process_combat_state(self):
-        logger.info("Battle agent begin processing combat state")
+        logger.debug("Battle agent begin processing combat state")
         current_bc: sts.BattleContext = self.game.bc
         if self.searcher is None or current_bc.is_same_rng_counters(self.searcher.root_state):
             logger.info("Battle agent resetting search tree")

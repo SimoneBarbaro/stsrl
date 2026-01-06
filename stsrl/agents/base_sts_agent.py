@@ -16,8 +16,11 @@ class BaseAgent(SimpleAgent):
         self.game: GameManager = None
 
     def handle_error(self, error):
-        logger.exception(f"Error from communication mod: {error}", exc_info=True)
-        super().handle_error(error)
+        error_str = error.get("error", error)
+        logger.error(f"Error from communication mod: {error_str}")
+        if "game_state" in error:
+            return self.get_simple_next_action_in_game(error["game_state"])
+        return super().handle_error(error_str)
 
     def _process_combat_state(self):
         pass

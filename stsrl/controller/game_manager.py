@@ -198,7 +198,7 @@ class GameCoordinator(Coordinator):
                 if self.last_error is not None:
                     self.action_queue.clear()
                     if self.error_callback is not None:
-                        new_action = self.error_callback(self.last_error)
+                        new_action = self.error_callback({"error": self.last_error, "game_state": self.last_game_state})
                         if isinstance(new_action, Action):
                             self.add_action_to_queue(new_action)
                 elif self.in_game:

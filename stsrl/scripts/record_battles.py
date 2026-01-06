@@ -33,7 +33,7 @@ if __name__ == "__main__":
     filename = f"battle_logs_A{args.ascension}.log"
     agent = ImitationLoggerAgent(
         os.path.join(args.dir, filename),
-        real_agent=BattleAgent(num_simulations=300000)
+        real_agent=BattleAgent(num_simulations=1000000)
     )
     coordinator.register_command_error_callback(agent.handle_error)
     coordinator.register_state_change_callback(agent.get_next_action_in_game)

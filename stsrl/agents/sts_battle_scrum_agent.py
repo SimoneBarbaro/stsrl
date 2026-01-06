@@ -15,9 +15,9 @@ class BattleAgent(BaseAgent):
         self.searcher: sts.BattleAgent = None
 
     def _process_combat_state(self):
-        logger.info("Battle agent begin processing combat state")
+        logger.debug("Battle agent begin processing combat state")
         current_bc: sts.BattleContext = self.game.bc
-        logger.info("Battle agent resetting search tree")
+        logger.debug("Battle agent resetting search tree")
         self.searcher = sts.BattleAgent(current_bc)
         self.searcher.search(self.num_simulations)
 
