@@ -19,8 +19,9 @@ class ImitationLoggerAgent(BaseAgent):
     def _pick_next_action(self):
         action = self.real_agent.get_next_action_in_game(self.game)
         try:
-            with open(self.log_file, "a") as f:
-                f.write("{"  + f'"state": {self.game.json_state}, "comm_action": "{print_action(action)}", {self.real_agent.log_next_action()}' + '}\n')
+            if self.real_agent.game.bc:
+                with open(self.log_file, "a") as f:
+                    f.write("{"  + f'"state": {self.game.json_state}, "comm_action": "{print_action(action)}", {self.real_agent.log_next_action()}' + '}\n')
         except Exception as e:
             logger.error(f"Error logging action: {e}")
         return action

@@ -25,6 +25,7 @@ if __name__ == "__main__":
         )
     parser.add_argument('--dir', help="dir where to save the games", type=str)
     parser.add_argument('--ascension', help="ascension level", type=int, default=0)
+    parser.add_argument('--num-simulations', help="number of simulations", type=int, default=600000)
     args = parser.parse_args()
     os.makedirs(args.dir, exist_ok=True)
     coordinator = GameCoordinator()
@@ -33,7 +34,7 @@ if __name__ == "__main__":
     filename = f"battle_logs_A{args.ascension}.log"
     agent = ImitationLoggerAgent(
         os.path.join(args.dir, filename),
-        real_agent=BattleAgent(num_simulations=1000000)
+        real_agent=BattleAgent(num_simulations=args.num_simulations)
     )
     coordinator.register_command_error_callback(agent.handle_error)
     coordinator.register_state_change_callback(agent.get_next_action_in_game)

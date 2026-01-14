@@ -1,4 +1,8 @@
-"""Behavioral Cloning - moved to separate file for clarity."""
+"""Behavioral Cloning - Imitation Learning Module.
+
+Provides tools for training policies via behavioral cloning with value functions,
+and loading game logs for supervised learning.
+"""
 
 from .behavioral_cloning import (
     BehavioralCloningPolicy,

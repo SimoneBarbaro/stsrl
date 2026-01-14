@@ -103,6 +103,7 @@ def main(args):
             action_mask_key="action_mask",
             env_config={"battles": battles}
     )
+    #config.env_runners(num_env_runners=0).build().training_step()
 
     path = os.path.join(dir_path, "../../experiments", "ray_tune")
     experiment_dir = os.path.join(path, args.experiment_name)

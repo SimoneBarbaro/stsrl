@@ -183,11 +183,14 @@ class StsBattleFromSavesEnvironment(StsBattleEnvironment):
     def reset(self, seed: Optional[int] = None, options: Optional[dict] = None):
         if seed is not None:
             random.seed(seed)
-        game_string = random.choice(self.battles)
-        self.gc = sts.GameContext()
-        self.gc.init_from_json(game_string)
-        self.bc = sts.BattleContext()
-        self.bc.init_from_json(self.gc, game_string)
+        try:
+            game_string = random.choice(self.battles)
+            self.gc = sts.GameContext()
+            self.gc.init_from_json(game_string)
+            self.bc = sts.BattleContext()
+            self.bc.init_from_json(self.gc, game_string)
+        except RuntimeError as e:
+            logger.warning(f"Error init from json: {e}", exc_info=e)
 
         logger.debug("Game context Reset -> %s", str(self.gc))
         logger.debug("Battle context Reset -> %s", str(self.bc))
