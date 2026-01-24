@@ -29,19 +29,14 @@ from typing import List, Tuple
 
 import gymnasium as gym
 import ray
-import torch.nn as nn
 from ray import tune
 from ray.rllib.algorithms.bc import BCConfig
 from ray.rllib.algorithms.ppo.ppo_catalog import PPOCatalog
 from ray.rllib.core.columns import Columns
-from ray.rllib.core.models.configs import MLPHeadConfig
 from ray.rllib.core.models.configs import ModelConfig
 from ray.rllib.core.rl_module import RLModuleSpec
-from ray.rllib.core.rl_module.apis.value_function_api import ValueFunctionAPI
-from ray.rllib.core.rl_module.torch import TorchRLModule
 from ray.rllib.examples.rl_modules.classes.action_masking_rlm import ActionMaskingTorchRLModule
-from ray.rllib.utils.annotations import override
-from ray.rllib.env.single_agent_episode import SingleAgentEpisode
+
 from stsrl.environments.battle_env import StsBattleFromSavesEnvironment, StsBattleEnvironment
 from stsrl.game_encoding import StsEncodings
 from stsrl.imitation import (
@@ -51,7 +46,7 @@ from stsrl.models.game_embeddings import BattleEmbeddingModule
 from stsrl.models.game_embeddings import StsEmbeddingModuleEncoderConfig
 
 logger = logging.getLogger(__name__)
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.DEBUG)
 
 dir_path = os.path.dirname(os.path.realpath(__file__))
 
@@ -120,8 +115,19 @@ class OfflineDataConverter:
                 episode_ids = json.loads(state_str).get("seed")
                 env = StsBattleFromSavesEnvironment([state_str])
                 obs, info = env.reset()
+
+                # how is this line even in the logs?
+                if env.bc.player.hp == 0:
+                    continue
+                if len(info["legal_actions"]) == 0:
+                    logger.warning(f"Battle state {state_str} is illegal starting state, skip")
+                    continue
+
                 action = pair.action
                 next_obs, reward, done, truncated, info = env.step(action)
+                # Skip useless (lose immediately) actions from demonstrator
+                if env.bc.player.hp == 0:
+                    continue
 
                 observations.append(obs["observations"])
                 actions.append(action)
