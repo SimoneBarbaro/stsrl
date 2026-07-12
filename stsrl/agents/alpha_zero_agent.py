@@ -66,9 +66,9 @@ class AlphaZeroMCTSAgent(BaseAgent):
         """Process combat state by running MCTS."""
         logger.info("AlphaZero agent begin processing combat state")
         current_bc = self.game.bc
-        
+
         # Run MCTS from current state
-        self.policy, self.root = self.mcts.search(current_bc, self.num_simulations)
+        self.policy, self.root = self.mcts.search(current_bc, self.num_simulations, game_context=self.game.gc)
         
         logger.debug(
             f"MCTS complete: root_visits={self.root.visit_count}, "
@@ -139,18 +139,21 @@ class AlphaZeroBattleAgent:
         self.mcts_config = MCTSConfig(num_simulations=num_simulations)
         self.mcts = AlphaZeroMCTS(network, self.mcts_config)
     
-    def get_action(self, battle_context: sts.BattleContext, greedy: bool = False) -> sts.SearchAction:
+    def get_action(self, battle_context: sts.BattleContext, greedy: bool = False,
+                  game_context: Optional[sts.GameContext] = None) -> sts.SearchAction:
         """
         Get best action for the battle context.
-        
+
         Args:
             battle_context: Current battle state
             greedy: If True, pick action with highest visit count. If False, sample.
-        
+            game_context: The battle's GameContext (holds relics); see
+                `AlphaZeroMCTS.search`'s docstring for why this matters.
+
         Returns:
             Action to take
         """
-        policy, root = self.mcts.search(battle_context, self.num_simulations)
+        policy, root = self.mcts.search(battle_context, self.num_simulations, game_context=game_context)
         
         if greedy:
             action = root.get_best_action()

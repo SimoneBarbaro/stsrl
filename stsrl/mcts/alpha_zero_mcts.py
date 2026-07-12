@@ -131,27 +131,33 @@ class Node:
         self.action_visits[action] += 1
         self.action_value_sum[action] += value
     def get_best_action(self) -> Optional[Any]:
-        """Get action with highest visit count."""
+        """Get action with highest visit count. `children`/`action_visits` are
+        keyed by `action.value` (see `AlphaZeroMCTS._select_action_puct`'s
+        docstring); returns the real `SearchAction` via the winning child's
+        `parent_action` so callers can execute it directly."""
         if not self.children:
             return None
-        return max(self.children.keys(), key=lambda a: self.action_visits[a])
+        best_key = max(self.children.keys(), key=lambda k: self.action_visits[k])
+        return self.children[best_key].parent_action
+
     def get_action_with_temperature(self, temperature: float) -> Optional[Any]:
         """Sample action proportional to visits with temperature."""
         if not self.children:
             return None
-        
-        visits = np.array([self.action_visits[a] for a in self.children.keys()])
-        
+
+        visits = np.array([self.action_visits[k] for k in self.children.keys()])
+
         if temperature == 0:
-            return max(self.children.keys(), key=lambda a: self.action_visits[a])
-        
+            best_key = max(self.children.keys(), key=lambda k: self.action_visits[k])
+            return self.children[best_key].parent_action
+
         # Apply temperature
         visits = visits ** (1.0 / temperature)
         visits = visits / (visits.sum() + 1e-8)
-        
-        action_list = list(self.children.keys())
-        idx = np.random.choice(len(action_list), p=visits)
-        return action_list[idx]
+
+        key_list = list(self.children.keys())
+        idx = np.random.choice(len(key_list), p=visits)
+        return self.children[key_list[idx]].parent_action
 
 class AlphaZeroMCTS:
     """
@@ -190,33 +196,47 @@ class AlphaZeroMCTS:
         self.statistics = MCTSStatistics()
         self.min_max_stats = MinMaxStats()
         self.pending_nodes = []  # For batch evaluation
-        
+        self.game_context: Optional[sts.GameContext] = None
+
         logger.debug(f"Initialized AlphaZeroMCTS with config: {self.config}")
-    
-    def search(self, battle_context: sts.BattleContext, num_simulations: int = None) -> Tuple[np.ndarray, Node]:
+
+    def search(self, battle_context: sts.BattleContext, num_simulations: int = None,
+              game_context: Optional[sts.GameContext] = None) -> Tuple[np.ndarray, Node]:
         """
         Run MCTS search from the given battle state.
-        
+
         Args:
             battle_context: Current battle context
             num_simulations: Number of simulations to run (uses config default if None)
-        
+            game_context: The battle's `sts.GameContext` (holds relics/deck, which
+                `encodeBattle` reads separately from `battle_context`). Required for
+                network evaluations during search to match what BC training saw —
+                without it, every leaf evaluation sees a relic-blind encoding.
+
         Returns:
             Tuple of (policy_vector, root_node)
             - policy_vector: Visit-count based policy over legal actions
             - root_node: Root node of search tree
         """
         num_simulations = num_simulations or self.config.num_simulations
-        
+
+        if game_context is None:
+            logger.warning(
+                "AlphaZeroMCTS.search() called without game_context: relics will be "
+                "encoded as empty for every network evaluation in this search, which "
+                "does not match what the network saw during BC training."
+            )
+        self.game_context = game_context
+
         start_time = time.time()
         self.statistics = MCTSStatistics()
         self.min_max_stats = MinMaxStats()
-        
+
         # Initialize root
         self.root_state = sts.BattleContext(battle_context)
         self.root = Node(is_chance=False)
         self.root.depth = 0
-        
+
         if self._is_terminal(self.root_state):
             logger.debug("Root state is terminal, returning immediate evaluation")
             return self._get_policy_vector(self.root), self.root
@@ -255,22 +275,22 @@ class AlphaZeroMCTS:
         # Clone root state for this simulation
         sim_state = sts.BattleContext(self.root_state)
         sim_path = [self.root]
-        action_path = []
-        
+        action_key_path = []  # action.value ints, parallel to sim_path[1:]
+
         node = self.root
         depth = 0
-        
+
         # Selection and expansion
         while not self._is_terminal(sim_state) and depth < self.config.max_depth:
             depth += 1
-            
+
             if not node.is_expanded():
                 # Leaf node - initialize with network priors and evaluate
                 self._initialize_node(node, sim_state)
                 leaf_value = node.value_prior or 0.0
                 self.statistics.leaf_evaluations += 1
                 break
-            
+
             # Decision node: select via PUCT
             if self.config.use_progressive_widening and len(node.children) < self._get_max_children(node):
                 # Can expand - try to add a new action
@@ -279,28 +299,28 @@ class AlphaZeroMCTS:
                     sim_state.execute(action)
                     child_node = Node(is_chance=False)
                     child_node.depth = node.depth + 1
-                    node.children[action] = child_node
+                    node.children[action.value] = child_node
                     child_node.parent = node
                     child_node.parent_action = action
                     sim_path.append(child_node)
-                    action_path.append(action)
+                    action_key_path.append(action.value)
                     self.statistics.nodes_created += 1
-                    
+
                     # Initialize child node
                     self._initialize_node(child_node, sim_state)
                     leaf_value = child_node.value_prior or 0.0
                     self.statistics.leaf_evaluations += 1
                     break
-            
+
             # Otherwise, select best child via PUCT
             action = self._select_action_puct(node, sim_state)
             if action is None:
                 break
-            
+
             sim_state.execute(action)
-            next_node = node.children[action]
+            next_node = node.children[action.value]
             sim_path.append(next_node)
-            action_path.append(action)
+            action_key_path.append(action.value)
             node = next_node
         
         # Terminal node evaluation
@@ -320,7 +340,7 @@ class AlphaZeroMCTS:
         self.statistics.max_tree_depth = max(self.statistics.max_tree_depth, depth)
         
         # Backup value through the path
-        self._backup(sim_path, action_path, leaf_value)
+        self._backup(sim_path, action_key_path, leaf_value)
     
     def _initialize_node(self, node: Node, state: sts.BattleContext):
         """Initialize node with network priors.
@@ -355,10 +375,15 @@ class AlphaZeroMCTS:
         node.value_prior = float(np.clip(value, -1.0, 1.0))
     
     def _get_state_vector(self, state: sts.BattleContext) -> np.ndarray:
-        """Extract normalized state vector for network inference."""
-        # Use a dummy game context for encoding
-        # In production, this should be passed in or cached
-        gc = sts.GameContext()
+        """Extract normalized state vector for network inference.
+
+        `encode_battle` reads relics from the *game* context (`gc.relics`),
+        separately from the battle context. Use the real one set by `search()`
+        so leaf evaluations see the player's actual relics, matching what BC
+        training encoded — a dummy `GameContext()` here would silently encode
+        every state as "no relics equipped".
+        """
+        gc = self.game_context if self.game_context is not None else sts.GameContext()
         obs = StsEncodings.encode_battle(gc, state)
         # Convert to numpy array if it's a list
         if isinstance(obs, list):
@@ -370,48 +395,58 @@ class AlphaZeroMCTS:
         return obs / (max_vals + 1e-8)
     
     def _select_action_puct(self, node: Node, state: sts.BattleContext) -> Optional[Any]:
-        """Select action using PUCT formula."""
+        """Select action using PUCT formula.
+
+        `sts.SearchAction` has no `__eq__`/`__hash__` binding, so it hashes by
+        Python object identity. `state.get_available_actions()` constructs a
+        fresh action object on every call, meaning even the logically same
+        action never compares equal across simulations — every tree lookup
+        keyed on the action object itself was silently missing. The fix is to
+        key everything on `action.value` (the underlying int bitmask, stable
+        across simulations for "the same" open-loop decision) and only use
+        the freshly-fetched action *object* for things that must execute
+        against this simulation's concrete state.
+        """
         if not node.children:
             return None
-        
+
         legal_actions = state.get_available_actions()
-        legal_action_set = {a for a in legal_actions}
-        
+
         best_score = -float('inf')
         best_action = None
-        
+
         total_visits = node.visit_count + 1e-8
-        
-        for action in node.children.keys():
-            if action not in legal_action_set:
+
+        for action in legal_actions:
+            key = action.value
+            if key not in node.children:
                 continue
-            
-            child = node.children[action]
-            q_value = node.get_q_value(action)
-            action_visits = node.action_visits[action]
-            
+
+            q_value = node.get_q_value(key)
+            action_visits = node.action_visits[key]
+
             # Get policy prior for this action
             action_idx = StsEncodings.encode_battle_action(action)
             prior = node.policy_prior[action_idx] if action_idx < len(node.policy_prior) else 1e-8
-            
+
             # PUCT formula: Q + c_puct * P * sqrt(N) / (1 + n)
             exploration = self.config.c_puct * prior * math.sqrt(total_visits) / (1.0 + action_visits)
             score = q_value + exploration
-            
+
             if score > best_score:
                 best_score = score
                 best_action = action
-        
+
         return best_action
-    
+
     def _sample_unexpanded_action(self, node: Node, state: sts.BattleContext) -> Optional[Any]:
         """Sample an unexpanded action proportional to policy prior."""
         legal_actions = state.get_available_actions()
-        unexpanded = [a for a in legal_actions if a not in node.children]
-        
+        unexpanded = [a for a in legal_actions if a.value not in node.children]
+
         if not unexpanded:
             return None
-        
+
         # Sample from policy prior
         if node.policy_prior is not None:
             priorities = np.zeros(len(unexpanded))
@@ -419,12 +454,12 @@ class AlphaZeroMCTS:
                 action_idx = StsEncodings.encode_battle_action(action)
                 if action_idx < len(node.policy_prior):
                     priorities[i] = node.policy_prior[action_idx]
-            
+
             if priorities.sum() > 0:
                 priorities = priorities / priorities.sum()
                 idx = self.rand_gen.choices(range(len(unexpanded)), weights=priorities, k=1)[0]
                 return unexpanded[idx]
-        
+
         # Fallback to uniform
         return self.rand_gen.choice(unexpanded)
     
@@ -446,61 +481,63 @@ class AlphaZeroMCTS:
         else:
             return -1.0
     
-    def _backup(self, path: List[Node], action_path: List[Any], value: float):
+    def _backup(self, path: List[Node], action_key_path: List[int], value: float):
         """Backup value through the path with proper action statistics."""
         self.min_max_stats.update(value)
-        
+
         # Update nodes and edge statistics
         # Include all nodes in the path (not just interior nodes)
         for i in range(len(path)):
             node = path[i]
-            
+
             node.increment_visit(value)
-            
+
             # Update action statistics for nodes that have incoming edges
-            if i < len(action_path):
-                action = action_path[i]
-                node.update_action(action, value)
-    
+            if i < len(action_key_path):
+                node.update_action(action_key_path[i], value)
+
     def _get_policy_vector(self, node: Node) -> np.ndarray:
-        """Get policy vector based on visit counts."""
+        """Get policy vector based on visit counts. `node.action_visits` is
+        keyed by `action.value` (see `_select_action_puct`'s docstring); decode
+        each key back to a real `SearchAction` via the child's `parent_action`
+        to get the encoded action index."""
         policy = np.zeros(StsEncodings.encodingInstance.battle_action_space_size)
-        
+
         if node.visit_count == 0:
             return policy
-        
+
         total_visits = node.visit_count
-        
-        for action, visits in node.action_visits.items():
-            # Handle both integer IDs (for testing) and SearchAction objects
-            if isinstance(action, int):
-                action_idx = action
-            else:
-                action_idx = StsEncodings.encode_battle_action(action)
+
+        for action_key, visits in node.action_visits.items():
+            child = node.children.get(action_key)
+            if child is None or child.parent_action is None:
+                continue
+            action_idx = StsEncodings.encode_battle_action(child.parent_action)
             if action_idx < len(policy):
                 policy[action_idx] = visits / total_visits
-        
+
         # Ensure policy sums to approximately 1 for visited actions
         policy_sum = policy.sum()
         if policy_sum > 0 and abs(policy_sum - 1.0) > 1e-5:
             # Renormalize if needed (due to floating point errors or missing actions)
             policy = policy / policy_sum
-        
+
         return policy
-    
+
     def _get_max_children(self, node: Node) -> int:
         """Get max children for progressive widening."""
         if not self.config.use_progressive_widening:
             return float('inf')
-        
+
         visits = max(node.visit_count, 1)
         max_children = max(1, int(self.config.k_pw * (visits ** self.config.alpha_pw)))
         return max_children
-    
+
     def update_root(self, action: Any):
         """Update root after taking an action in the actual game."""
-        if action in self.root.children:
-            self.root = self.root.children[action]
+        key = action.value if hasattr(action, "value") else action
+        if key in self.root.children:
+            self.root = self.root.children[key]
             logger.debug(
                 f"Root updated with action {action}, "
                 f"new subtree: visits={self.root.visit_count}, children={len(self.root.children)}"
@@ -508,30 +545,34 @@ class AlphaZeroMCTS:
         else:
             logger.warning(f"Root update action {action} not in tree, resetting")
             self.root = None
-    
+
     def get_best_action(self) -> Optional[Any]:
-        """Get the action with highest visit count (greedy)."""
+        """Get the action with highest visit count (greedy). Returns the real
+        `SearchAction` object (via the winning child's `parent_action`), not
+        the internal `action.value` key, so callers can execute it directly."""
         if not self.root or not self.root.children:
             return None
-        
-        best_action = max(self.root.children.keys(), 
-                         key=lambda a: self.root.action_visits[a])
-        return best_action
-    
+
+        best_key = max(self.root.children.keys(),
+                       key=lambda k: self.root.action_visits[k])
+        return self.root.children[best_key].parent_action
+
     def get_action_with_temperature(self, temperature: float = 1.0) -> Optional[Any]:
-        """Sample action proportional to visits with temperature."""
+        """Sample action proportional to visits with temperature. Returns a
+        real `SearchAction` object (see `get_best_action`)."""
         if not self.root or not self.root.children:
             return None
-        
-        visits = np.array([self.root.action_visits[a] for a in self.root.children.keys()])
-        
+
+        visits = np.array([self.root.action_visits[k] for k in self.root.children.keys()])
+
         if temperature == 0:
-            return max(self.root.children.keys(), key=lambda a: self.root.action_visits[a])
-        
+            best_key = max(self.root.children.keys(), key=lambda k: self.root.action_visits[k])
+            return self.root.children[best_key].parent_action
+
         # Apply temperature
         visits = visits ** (1.0 / temperature)
         visits = visits / (visits.sum() + 1e-8)
-        
-        action_list = list(self.root.children.keys())
-        idx = self.rand_gen.choices(range(len(action_list)), weights=visits, k=1)[0]
-        return action_list[idx]
+
+        key_list = list(self.root.children.keys())
+        idx = self.rand_gen.choices(range(len(key_list)), weights=visits, k=1)[0]
+        return self.root.children[key_list[idx]].parent_action

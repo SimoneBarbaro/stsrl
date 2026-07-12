@@ -33,14 +33,18 @@ logger = logging.getLogger(__name__)
 
 
 class GameStateActionPair:
-    """Single (normalized state, legal-action mask, action, value target)."""
+    """Single (normalized state, legal-action mask, action, value target).
 
-    def __init__(self, record: Record, value_target: float):
-        gc = sts.GameContext()
-        gc.init_from_json(record.state_json)
-        bc = sts.BattleContext()
-        bc.init_from_json(gc, record.state_json)
+    Constructed directly from live `sts.GameContext`/`sts.BattleContext`
+    objects — the JSON-log path (`from_record`) and the headless generator
+    (`stsrl/scripts/generate_bc_data.py`, which drives `StsBattleEnvironment`
+    + the scrum teacher purely in-process, no live game/JSON round-trip
+    needed) both just need to obtain a `(gc, bc)` pair however is convenient
+    for their source and hand it here.
+    """
 
+    def __init__(self, gc: sts.GameContext, bc: sts.BattleContext, action_idx: int,
+                value_target: float, seed=None):
         raw_obs = np.asarray(StsEncodings.encode_battle(gc, bc), dtype=np.float32)
         max_vals = np.asarray(StsEncodings.nniInstance.getBattleObservationMaximums(), dtype=np.float32)
         # Normalized the same way as StsBattleEnvironment._get_obs / AlphaZeroMCTS
@@ -49,9 +53,32 @@ class GameStateActionPair:
         self.state = raw_obs / (max_vals + 1e-8)
 
         self.mask = np.asarray(bc.get_valid_actions_mask(), dtype=bool)
-        self.action = record.action_idx
+        self.action = action_idx
         self.value_target = value_target
-        self.seed = record.seed
+        self.seed = seed
+
+    @classmethod
+    def from_record(cls, record: Record, value_target: float) -> "GameStateActionPair":
+        """Build from a recorded-log `Record` (JSON state), reconstructing the
+        C++ objects via `init_from_json`."""
+        gc = sts.GameContext()
+        gc.init_from_json(record.state_json)
+        bc = sts.BattleContext()
+        bc.init_from_json(gc, record.state_json)
+        return cls(gc, bc, record.action_idx, value_target, seed=record.seed)
+
+    @classmethod
+    def from_arrays(cls, state: np.ndarray, mask: np.ndarray, action: int,
+                    value_target: float, seed=None) -> "GameStateActionPair":
+        """Build directly from pre-encoded arrays (the `.npz` cache path in
+        `data_io.py`), skipping C++ object construction entirely."""
+        self = cls.__new__(cls)
+        self.state = np.asarray(state, dtype=np.float32)
+        self.mask = np.asarray(mask, dtype=bool)
+        self.action = int(action)
+        self.value_target = float(value_target)
+        self.seed = None if seed is None else int(seed)
+        return self
 
     @property
     def num_legal_actions(self) -> int:
@@ -71,7 +98,7 @@ def build_state_action_pairs(records: List[Record], value_discount_gamma: float 
             if rec.action_idx is None:
                 continue
             try:
-                pairs.append(GameStateActionPair(rec, value_target=target))
+                pairs.append(GameStateActionPair.from_record(rec, value_target=target))
             except Exception as e:  # noqa: BLE001 - a handful of malformed states shouldn't kill the load
                 logger.debug("Skipping unparseable record: %s", e)
     logger.info("Built %d state-action pairs from %d trajectories", len(pairs), len(trajectories))
@@ -255,8 +282,9 @@ class BehavioralCloningTrainer:
 
 
 class GameLogLoader:
-    """Load recorded battle logs (either raw comm-mod format or
-    `{"state":..., "action_idx":...}` BC format) into trajectory-aware
+    """Load recorded battle logs (raw comm-mod JSONL format, the
+    `{"state":..., "action_idx":...}` BC JSONL format, or a `.npz` produced by
+    `stsrl/imitation/data_io.py` / `generate_bc_data.py`) into trajectory-aware
     state-action pairs with real value targets."""
 
     @staticmethod
@@ -265,12 +293,27 @@ class GameLogLoader:
         return build_state_action_pairs(records, value_discount_gamma=value_discount_gamma)
 
     @staticmethod
+    def load_from_npz(npz_file: Path) -> List[GameStateActionPair]:
+        from stsrl.imitation.data_io import load_pairs_npz
+        return load_pairs_npz(Path(npz_file))
+
+    @staticmethod
+    def load_from_path(path: Path, value_discount_gamma: float = 0.98) -> List[GameStateActionPair]:
+        """Dispatch on file extension: `.npz` -> `load_from_npz`, else -> `load_from_json`."""
+        path = Path(path)
+        if path.suffix == ".npz":
+            return GameLogLoader.load_from_npz(path)
+        return GameLogLoader.load_from_json(path, value_discount_gamma=value_discount_gamma)
+
+    @staticmethod
     def load_from_directory(log_dir: Path, value_discount_gamma: float = 0.98) -> List[GameStateActionPair]:
         pairs: List[GameStateActionPair] = []
         for json_file in Path(log_dir).glob("*.log"):
             pairs.extend(GameLogLoader.load_from_json(json_file, value_discount_gamma=value_discount_gamma))
         for json_file in Path(log_dir).glob("*.json"):
             pairs.extend(GameLogLoader.load_from_json(json_file, value_discount_gamma=value_discount_gamma))
+        for npz_file in Path(log_dir).glob("*.npz"):
+            pairs.extend(GameLogLoader.load_from_npz(npz_file))
         logger.info(f"Loaded {len(pairs)} state-action pairs from {log_dir}")
         return pairs
 

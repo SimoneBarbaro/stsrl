@@ -1,12 +1,17 @@
 """Experiment infrastructure for behavioral cloning: config, resumable
-checkpointing, TensorBoard logging, LR scheduling, and value-metric-driven
-early stopping. This is what turns `BehavioralCloningTrainer` (the loss/step
-logic in `behavioral_cloning.py`) into a real, reproducible ML experiment
-rather than a one-shot script.
+checkpointing, TensorBoard logging, LR scheduling, and metric-driven early
+stopping. This is what turns `BehavioralCloningTrainer` (the loss/step logic
+in `behavioral_cloning.py`) into a real, reproducible ML experiment rather
+than a one-shot script.
 
-Early stopping and "best" checkpoint selection both track **validation value
-loss**, not total loss — the value model is the Phase-1 deliverable (see the
-imitation-learning plan), so that is the metric that must not silently regress.
+Early stopping and "best" checkpoint selection both track `checkpoint_score`
+(see below): validation value loss penalized by policy top-3 accuracy,
+weighted by `TrainingConfig.checkpoint_policy_weight`. Value loss still
+dominates by default (the value model is the Phase-1 deliverable — see the
+imitation-learning plan) but a config with `checkpoint_policy_weight=0.0`
+recovers the old value-loss-only behavior exactly. `run_bc_tuning.py`'s
+Optuna objective uses this same function so a sweep's "best trial" and that
+trial's own saved "best checkpoint" agree on what "best" means.
 """
 import dataclasses
 import json
@@ -55,9 +60,23 @@ class TrainingConfig:
     lr_scheduler_patience: int = 5
     lr_scheduler_factor: float = 0.5
     seed: int = 0
+    # Weight on val top3_accuracy subtracted from val value_loss when scoring
+    # checkpoints for early-stopping/"best" selection (see `checkpoint_score`).
+    # 0.0 recovers pure value-loss selection.
+    checkpoint_policy_weight: float = 0.3
 
     def to_dict(self) -> Dict:
         return dataclasses.asdict(self)
+
+
+def checkpoint_score(val_metrics: Dict, policy_weight: float) -> float:
+    """Lower is better: value calibration penalized by policy quality.
+
+    Used both for `run_training`'s own "best checkpoint"/early-stopping
+    selection and as the Optuna objective in `run_bc_tuning.py`, so a sweep's
+    notion of "best trial" and that trial's saved checkpoint agree.
+    """
+    return val_metrics["value_loss"] - policy_weight * val_metrics["top3_accuracy"]
 
 
 def build_network(config: TrainingConfig, num_actions: int, device: str) -> BattlePolicyValueNetwork:
@@ -88,7 +107,7 @@ def _log_epoch(tb_writer: SummaryWriter, split: str, epoch: int, metrics: Dict):
 
 
 def save_checkpoint(path: Path, net: BattlePolicyValueNetwork, trainer: BehavioralCloningTrainer,
-                    scheduler, epoch: int, best_val_value_loss: float,
+                    scheduler, epoch: int, best_val_value_loss: float, best_checkpoint_score: float,
                     patience_counter: int, config: TrainingConfig, num_actions: int):
     torch.save({
         "epoch": epoch,
@@ -96,6 +115,7 @@ def save_checkpoint(path: Path, net: BattlePolicyValueNetwork, trainer: Behavior
         "optimizer_state_dict": trainer.optimizer.state_dict(),
         "scheduler_state_dict": scheduler.state_dict(),
         "best_val_value_loss": best_val_value_loss,
+        "best_checkpoint_score": best_checkpoint_score,
         "patience_counter": patience_counter,
         "config": config.to_dict(),
         "num_actions": num_actions,
@@ -163,6 +183,7 @@ def run_training(
 
     start_epoch = 0
     best_val_value_loss = float("inf")
+    best_checkpoint_score = float("inf")
     patience_counter = 0
 
     if resume_from is not None and Path(resume_from).exists():
@@ -172,6 +193,10 @@ def run_training(
         scheduler.load_state_dict(ckpt["scheduler_state_dict"])
         start_epoch = ckpt["epoch"] + 1
         best_val_value_loss = ckpt["best_val_value_loss"]
+        # Older checkpoints (pre-checkpoint_score) won't have this key; falling
+        # back to the value-loss-only score keeps resume from spuriously
+        # "improving" on epoch 1 and resetting patience.
+        best_checkpoint_score = ckpt.get("best_checkpoint_score", best_val_value_loss)
         patience_counter = ckpt["patience_counter"]
         restore_rng_state(ckpt)
         logger.info(f"Resumed from {resume_from} at epoch {start_epoch}")
@@ -195,12 +220,14 @@ def run_training(
             scheduler.step(val_metrics["value_loss"])
             tb_writer.add_scalar("train/lr", trainer.optimizer.param_groups[0]["lr"], epoch)
 
-            improved = val_metrics["value_loss"] < best_val_value_loss
+            score = checkpoint_score(val_metrics, config.checkpoint_policy_weight)
+            improved = score < best_checkpoint_score
             if improved:
+                best_checkpoint_score = score
                 best_val_value_loss = val_metrics["value_loss"]
                 patience_counter = 0
                 save_checkpoint(best_path, net, trainer, scheduler, epoch,
-                               best_val_value_loss, patience_counter, config, num_actions)
+                               best_val_value_loss, best_checkpoint_score, patience_counter, config, num_actions)
             else:
                 patience_counter += 1
 
@@ -208,21 +235,22 @@ def run_training(
                 f"[{run_name}] epoch {epoch}: train value_loss={train_metrics['value_loss']:.4f} "
                 f"top1={train_metrics['top1_accuracy']:.3f} | "
                 f"val value_loss={val_metrics['value_loss']:.4f} value_corr={val_metrics['value_correlation']:.3f} "
-                f"top1={val_metrics['top1_accuracy']:.3f} (best={best_val_value_loss:.4f}, patience={patience_counter})"
+                f"top1={val_metrics['top1_accuracy']:.3f} (score={score:.4f}, best={best_checkpoint_score:.4f}, "
+                f"patience={patience_counter})"
             )
 
             if epoch_callback is not None:
                 epoch_callback(epoch, val_metrics)  # may raise (e.g. optuna.TrialPruned) to abort
 
             save_checkpoint(last_epoch_path, net, trainer, scheduler, epoch,
-                           best_val_value_loss, patience_counter, config, num_actions)
+                           best_val_value_loss, best_checkpoint_score, patience_counter, config, num_actions)
 
             if patience_counter >= config.patience:
-                logger.info(f"[{run_name}] Early stopping at epoch {epoch} (tracking val value_loss)")
+                logger.info(f"[{run_name}] Early stopping at epoch {epoch} (tracking checkpoint_score)")
                 break
         else:
             save_checkpoint(last_epoch_path, net, trainer, scheduler, epoch,
-                           best_val_value_loss, patience_counter, config, num_actions)
+                           best_val_value_loss, best_checkpoint_score, patience_counter, config, num_actions)
 
     tb_writer.close()
 
@@ -234,6 +262,7 @@ def run_training(
         "final_train_metrics": {k: v for k, v in final_train_metrics.items() if k != "per_action_type_accuracy"},
         "final_val_metrics": {k: v for k, v in final_val_metrics.items() if k != "per_action_type_accuracy"},
         "best_val_value_loss": best_val_value_loss,
+        "best_checkpoint_score": best_checkpoint_score,
         "checkpoint_path": str(result_path),
     }
     with open(experiment_path / f"summary_{run_name}.json", "w") as f:

@@ -10,6 +10,7 @@ import itertools
 import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 from torch.utils.data import DataLoader
@@ -147,6 +148,26 @@ class TestGameLogLoader:
     def test_split_random(self, small_pairs):
         train_pairs, val_pairs = GameLogLoader.split_dataset(small_pairs, train_ratio=0.8, split_by_seed=False)
         assert len(train_pairs) + len(val_pairs) == len(small_pairs)
+
+    def test_npz_round_trip(self, small_pairs, tmp_path):
+        # Regression test: load_pairs_npz previously re-decompressed the whole
+        # array from disk on every row access inside the load loop (NpzFile
+        # indexing is not cached), which was slow and eventually blew memory
+        # on a real-sized dataset. Materializing arrays once before the loop
+        # fixed it; this exercises the actual save/load path end-to-end.
+        from stsrl.imitation.data_io import save_pairs_npz
+
+        out = tmp_path / "pairs.npz"
+        save_pairs_npz(small_pairs, out)
+        loaded = GameLogLoader.load_from_npz(out)
+
+        assert len(loaded) == len(small_pairs)
+        for orig, back in zip(small_pairs, loaded):
+            np.testing.assert_allclose(back.state, orig.state, atol=1e-6)
+            np.testing.assert_array_equal(back.mask, orig.mask)
+            assert back.action == orig.action
+            assert back.value_target == pytest.approx(orig.value_target, abs=1e-6)
+            assert back.seed == orig.seed
 
 
 class TestBehavioralCloningTrainer:

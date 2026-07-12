@@ -118,8 +118,8 @@ def group_trajectories(records: List[Record]) -> List[List[Record]]:
     return trajectories
 
 
-def trajectory_value(trajectory: List[Record]) -> float:
-    """Terminal battle value assigned to every state in the trajectory.
+def battle_outcome_value(start_hp: Optional[float], final_hp: Optional[float]) -> float:
+    """Terminal battle value from raw start/final HP.
 
     Matches the canonical battle terminal reward in
     ``StsBattleEnvironment.compute_step_reward`` (battle_env.py): ``-1`` if the
@@ -129,14 +129,33 @@ def trajectory_value(trajectory: List[Record]) -> float:
     Continuous HP-preserved is used (not binary win/loss) because the scrum
     teacher wins nearly every battle, making a binary target near-constant and
     useless; "how much HP did this battle cost" is the informative signal.
+
+    Pulled out as a pure numeric helper (no ``Record``/JSON dependency) so
+    both the recorded-log path (``trajectory_value``) and headless generators
+    that only have raw C++ `player.hp` floats (``generate_bc_data.py``) share
+    one definition.
     """
-    start_hp = trajectory[0].current_hp
-    final_hp = trajectory[-1].current_hp
     if not start_hp or start_hp <= 0:
         return 0.0
     if final_hp is None or final_hp <= 0:
         return -1.0
     return min(1.0, final_hp / start_hp)
+
+
+def discounted_return_to_go_values(start_hp: Optional[float], final_hp: Optional[float],
+                                    n: int, gamma: float = 0.98) -> List[float]:
+    """Per-state discounted return-to-go targets from raw start/final HP and
+    trajectory length, without requiring `Record`/JSON objects. See
+    `discounted_return_to_go`'s docstring for why per-state discounting (not a
+    single constant target) matters."""
+    z = battle_outcome_value(start_hp, final_hp)
+    return [z * (gamma ** (n - 1 - i)) for i in range(n)]
+
+
+def trajectory_value(trajectory: List[Record]) -> float:
+    """Terminal battle value assigned to every state in the trajectory. See
+    `battle_outcome_value` for the underlying formula."""
+    return battle_outcome_value(trajectory[0].current_hp, trajectory[-1].current_hp)
 
 
 def discounted_return_to_go(trajectory: List[Record], gamma: float = 0.98) -> List[float]:
@@ -145,20 +164,19 @@ def discounted_return_to_go(trajectory: List[Record], gamma: float = 0.98) -> Li
 
     A single constant ``trajectory_value()`` assigned to every state gives a
     battle with N recorded states only **one** independent value label no
-    matter how many states it contains — with ~100 seeds that's only ~100
-    distinct labels, and a network with `BattleEmbeddingModule`'s exact-identity
-    card/relic encoding can trivially memorize "which battle is this" and
-    reproduce that label instead of learning a generalizable value function
-    (this is what caused the immediate value-loss overfitting: train value_loss
-    collapsing 10x while val value_loss got worse from epoch 0 onward).
+    matter how many states it contains. Discounting by steps-to-go turns each
+    trajectory into N distinct targets that also encode temporal position:
+    ``target(t) = z * gamma^(T-t)``, so the terminal state's target is exactly
+    z and earlier states are pulled toward 0 in proportion to how far they are
+    from the outcome.
 
-    Discounting by steps-to-go turns each trajectory into N genuinely distinct
-    targets that also encode temporal position, forcing the network to learn
-    "how close is this battle to being decided" rather than "which exact
-    battle is this": target(t) = z * gamma^(T-t), so the terminal state's
-    target is exactly z and earlier states are pulled toward 0 in proportion
-    to how far they are from the outcome.
+    Note: this alone is **not sufficient** to prevent value-head overfitting
+    when the underlying trajectory pool is small (~100 seeds) — the network
+    can still key off exact battle identity (via `BattleEmbeddingModule`'s
+    exact card/relic encoding) and separately infer turn-progress to
+    reconstruct the discount. It reduces but does not eliminate the shortcut;
+    generating more distinct trajectories (`generate_bc_data.py`) attacks the
+    actual root cause.
     """
-    z = trajectory_value(trajectory)
     n = len(trajectory)
-    return [z * (gamma ** (n - 1 - i)) for i in range(n)]
+    return discounted_return_to_go_values(trajectory[0].current_hp, trajectory[-1].current_hp, n, gamma)

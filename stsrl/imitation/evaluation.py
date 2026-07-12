@@ -144,6 +144,6 @@ def make_mcts_policy(net: BattlePolicyValueNetwork, mcts_config=None) -> Policy:
 
     def policy(obs, env):
         mcts = AlphaZeroMCTS(net, config)
-        mcts.search(env.bc, config.num_simulations)
+        mcts.search(env.bc, config.num_simulations, game_context=env.gc)
         return mcts.get_best_action()
     return policy
