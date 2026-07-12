@@ -6,4 +6,4 @@ ninja || exit
 mv slaythespire* ../../stsrl
 cd ../
 cd ../
-pip install --force-reinstall .
+pip install --force-reinstall -e .

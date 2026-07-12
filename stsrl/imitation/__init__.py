@@ -5,7 +5,6 @@ and loading game logs for supervised learning.
 """
 
 from .behavioral_cloning import (
-    BehavioralCloningPolicy,
     BehavioralCloningTrainer,
     GameStateActionPair,
     GameLogDataset,
@@ -13,7 +12,6 @@ from .behavioral_cloning import (
 )
 
 __all__ = [
-    'BehavioralCloningPolicy',
     'BehavioralCloningTrainer',
     'GameStateActionPair',
     'GameLogDataset',

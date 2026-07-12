@@ -58,6 +58,81 @@ class BattleEmbeddingModule(torch.nn.Module):
         return torch.cat([self.embedding_models[i](inputs[i]) for i in range(len(inputs))], dim=-1)
 
 
+# Split sizes matching NNInterface::encodeBattle (bindings-util.cpp): player,
+# player_info, status, 13 card-sized segments (10 positional hand slots + draw/
+# discard/exhaust pile count-bags), potions, relics, 5 monster slots.
+BATTLE_SPLIT_SIZES = [9, 8, 3 + 86] + [370 * 2] * 13 + [43, 180] + [101] * 5
+# Index ranges of the 13 card segments and 5 monster segments within that split.
+_CARD_SEGMENT_RANGE = (3, 3 + 13)
+_MONSTER_SEGMENT_RANGE = (3 + 13 + 2, 3 + 13 + 2 + 5)
+
+
+class AttentionBattleEncoder(torch.nn.Module):
+    """Token/attention encoder over the same `encodeBattle` observation.
+
+    `BattleEmbeddingModule` concatenates independent, bias-free linear maps of
+    each segment (hand slots, piles, monsters) with no interaction between
+    them before the first nonlinearity — it cannot represent combos between
+    specific hand cards or which card best answers a given monster's intent.
+    This encoder instead treats the 10 hand slots + 3 pile bags (13 card
+    tokens) and 5 monster slots as a token sequence, plus one pooled "global"
+    token for scalar player/status/potion/relic features, and runs a shallow
+    Transformer encoder over them so the network can attend across cards and
+    monsters directly. Exposes the same `embedding_size` + forward contract as
+    `BattleEmbeddingModule` so it drops into `BattlePolicyValueNetwork`
+    unchanged (see the encoder A/B experiment in `run_encoder_ab_experiment.py`).
+    """
+
+    def __init__(self, token_dim: int = 64, num_heads: int = 4, num_layers: int = 2,
+                dim_feedforward: int = 128, dropout: float = 0.1):
+        super().__init__()
+        self.token_dim = token_dim
+        self.embedding_size = token_dim
+
+        card_in = 370 * 2
+        monster_in = 101
+        global_in = 9 + 8 + (3 + 86) + 43 + 180  # player + player_info + status + potions + relics
+
+        self.card_token = torch.nn.Linear(card_in, token_dim, bias=False)
+        self.monster_token = torch.nn.Linear(monster_in, token_dim, bias=False)
+        self.global_token = torch.nn.Sequential(
+            torch.nn.Linear(global_in, token_dim),
+            torch.nn.ReLU(),
+        )
+
+        num_card_segments = _CARD_SEGMENT_RANGE[1] - _CARD_SEGMENT_RANGE[0]
+        num_monster_segments = _MONSTER_SEGMENT_RANGE[1] - _MONSTER_SEGMENT_RANGE[0]
+        # +1 for the global token at position 0.
+        self.position_embedding = torch.nn.Embedding(1 + num_card_segments + num_monster_segments, token_dim)
+
+        encoder_layer = torch.nn.TransformerEncoderLayer(
+            d_model=token_dim, nhead=num_heads, dim_feedforward=dim_feedforward,
+            dropout=dropout, batch_first=True,
+        )
+        self.transformer = torch.nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+
+    def forward(self, battle: torch.Tensor) -> torch.Tensor:
+        inputs = battle.split_with_sizes(BATTLE_SPLIT_SIZES, dim=-1)
+
+        player, player_info, status = inputs[0], inputs[1], inputs[2]
+        card_segments = inputs[_CARD_SEGMENT_RANGE[0]:_CARD_SEGMENT_RANGE[1]]
+        potions, relics = inputs[_CARD_SEGMENT_RANGE[1]], inputs[_CARD_SEGMENT_RANGE[1] + 1]
+        monster_segments = inputs[_MONSTER_SEGMENT_RANGE[0]:_MONSTER_SEGMENT_RANGE[1]]
+
+        global_features = torch.cat([player, player_info, status, potions, relics], dim=-1)
+        global_tok = self.global_token(global_features).unsqueeze(1)  # (batch, 1, token_dim)
+
+        card_toks = torch.stack([self.card_token(seg) for seg in card_segments], dim=1)  # (batch, 13, token_dim)
+        monster_toks = torch.stack([self.monster_token(seg) for seg in monster_segments], dim=1)  # (batch, 5, token_dim)
+
+        tokens = torch.cat([global_tok, card_toks, monster_toks], dim=1)  # (batch, 19, token_dim)
+        positions = torch.arange(tokens.shape[1], device=tokens.device)
+        tokens = tokens + self.position_embedding(positions).unsqueeze(0)
+
+        encoded = self.transformer(tokens)
+        return encoded[:, 0, :]  # pooled output: the attended global/CLS token
+
+
 class GameEmbeddingModule(torch.nn.Module):
     def __init__(self, player_embedding_shape=4,
                  boss_embedding_shape=2,

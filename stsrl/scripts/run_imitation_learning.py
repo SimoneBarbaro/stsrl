@@ -1,459 +1,152 @@
-"""
-Imitation Learning Bootstrap for Curriculum Training.
+"""Behavioral-cloning training + evaluation entrypoint.
 
-This script demonstrates how to use behavioral cloning to initialize
-a policy with a value function.
-
-The action space dimension is automatically retrieved from the environment.
+Trains a `BattlePolicyValueNetwork` via behavioral cloning against recorded
+scrum-teacher battle logs (see `stsrl/imitation/behavioral_cloning.py` and
+`training.py`), then scores it with the policy-agnostic evaluation harness
+(`stsrl/imitation/evaluation.py`) against the scrum-teacher ceiling and,
+optionally, BC + AlphaZeroMCTS — the three-policy comparison that answers
+"are we approaching the teacher, and does search add value?"
 
 Usage:
-    python run_imitation_learning.py \
-        --logs game_logs/ \
-        --experiment-dir experiments/ \
-        --experiment-name imitation_curriculum_001 \
-        --bc-epochs 50 \
-        --train-ratio 0.8
+    python -m stsrl.scripts.run_imitation_learning \
+        --logs resources/imitation/battle_logs_A0.log \
+        --experiment-dir experiments/bc \
+        --experiment-name imitation_v2 \
+        --max-epochs 100
 """
-
-import datetime
-import json
 import argparse
 import logging
-import os
 from pathlib import Path
-from typing import Optional, Dict, Tuple, List
-import torch
-from torch.utils.data import DataLoader
-from torch.utils.tensorboard import SummaryWriter
-import numpy as np
 
-from stsrl.imitation import (
-    GameLogLoader,
-    GameLogDataset,
-    BehavioralCloningPolicy,
-    BehavioralCloningTrainer
+from stsrl.environments.battle_env import load_prerecorded_battle
+from stsrl.imitation.behavioral_cloning import GameLogLoader
+from stsrl.imitation.evaluation import (
+    evaluate_policy,
+    make_mcts_policy,
+    make_network_policy,
+    make_scrum_policy,
 )
-from stsrl.environments.battle_env import StsBattleFromSavesEnvironment
+from stsrl.imitation.training import TrainingConfig, load_trained_network, run_training
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
 
 
-def load_and_prepare_data(logs_dir: Path, train_ratio: float = 0.8, split_by_seed: bool = True):
-    """Load game logs and prepare datasets.
-    
-    Args:
-        logs_dir: Path to log file or directory
-        train_ratio: Ratio for train split
-        split_by_seed: If True, split by unique seeds (model evaluates on unseen seeds)
-                      If False, split randomly by pairs
-    """
-    logger.info(f"Loading game logs from {logs_dir}")
-    
-    if logs_dir.is_dir():
-        pairs = GameLogLoader.load_from_directory(logs_dir)
-    else:
-        pairs = GameLogLoader.load_from_json(logs_dir)
-    
-    logger.info(f"Loaded {len(pairs)} state-action pairs")
-    
-    # Split into train/val by seed (ensures model generalizes to unseen seeds)
-    train_pairs, val_pairs = GameLogLoader.split_dataset(pairs, train_ratio, split_by_seed=split_by_seed)
-    logger.info(f"Train set: {len(train_pairs)}, Val set: {len(val_pairs)}")
-    
-    return train_pairs, val_pairs
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Behavioral cloning training + evaluation")
+    parser.add_argument("--logs", type=Path, required=True, help="BC training log file or directory")
+    parser.add_argument("--eval-battles", type=Path, default=None,
+                        help="Battle-start snapshot log for the evaluation harness "
+                             "(defaults to the bundled prerecorded battles)")
+    parser.add_argument("--experiment-dir", type=Path, required=True)
+    parser.add_argument("--experiment-name", type=str, default="imitation")
+    parser.add_argument("--resume-from", type=Path, default=None,
+                        help="Checkpoint to resume training from")
+    parser.add_argument("--train-ratio", type=float, default=0.8)
+    parser.add_argument("--value-discount-gamma", type=float, default=0.98,
+                        help="Discount applied to the per-trajectory outcome by steps-to-go, "
+                             "producing per-state value targets instead of one constant target "
+                             "per battle (mitigates value-head overfitting on small seed counts)")
 
+    parser.add_argument("--encoder-arm", type=str, default="simple")
+    parser.add_argument("--hidden-size", type=int, default=256)
+    parser.add_argument("--num-trunk-layers", type=int, default=2)
+    parser.add_argument("--dropout", type=float, default=0.1)
+    parser.add_argument("--learning-rate", type=float, default=1e-3)
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--policy-loss-weight", type=float, default=1.0)
+    parser.add_argument("--value-loss-weight", type=float, default=1.0)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--max-epochs", type=int, default=100)
+    parser.add_argument("--patience", type=int, default=15)
+    parser.add_argument("--seed", type=int, default=0)
 
-def train_behavioral_cloning(
-    train_pairs, val_pairs,
-    state_dim: int = 100,
-    action_dim: int = 10,
-    num_epochs: int = 100,
-    batch_size: int = 32,
-    learning_rate: float = 1e-3,
-    device: str = 'cuda',
-    experiment_path: Path = None,
-    policy_loss_weight: float = 1.0,
-    value_loss_weight: float = 0.5
-) -> Tuple[BehavioralCloningPolicy, Dict]:
-    """Train behavioral cloning policy with value function."""
-    
-    logger.info("=" * 80)
-    logger.info("BEHAVIORAL CLONING TRAINING")
-    logger.info("=" * 80)
-    
-    # Create TensorBoard writer
-    tb_writer = SummaryWriter(log_dir=str(experiment_path / 'tensorboard'))
-    
-    # Create datasets
-    train_dataset = GameLogDataset(train_pairs)
-    val_dataset = GameLogDataset(val_pairs)
-    
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=0
-    )
-    val_loader = DataLoader(
-        val_dataset,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=0
-    )
-    
-    # Create policy
-    policy = BehavioralCloningPolicy(
-        state_dim=state_dim,
-        action_dim=action_dim,
-        hidden_sizes=[512, 256, 128]
-    )
-    
-    # Train
-    trainer = BehavioralCloningTrainer(
-        policy,
-        learning_rate=learning_rate,
-        device=device,
-        policy_loss_weight=policy_loss_weight,
-        value_loss_weight=value_loss_weight
-    )
-    
-    logger.info(f"Training with {len(train_loader)} batches")
-    results = trainer.train(
-        train_loader,
-        val_loader=val_loader,
-        num_epochs=num_epochs,
-        patience=15
-    )
-    
-    # Log metrics to TensorBoard
-    for epoch, (policy_loss, value_loss, total_loss, accuracy) in enumerate(
-        zip(results['metrics']['policy_loss'], 
-            results['metrics']['value_loss'],
-            results['metrics']['total_loss'],
-            results['metrics']['accuracy'])
-    ):
-        tb_writer.add_scalar('train/policy_loss', policy_loss, epoch)
-        tb_writer.add_scalar('train/value_loss', value_loss, epoch)
-        tb_writer.add_scalar('train/total_loss', total_loss, epoch)
-        tb_writer.add_scalar('train/accuracy', accuracy, epoch)
-    
-    tb_writer.close()
-    
-    # Save checkpoint
-    checkpoint_path = experiment_path / 'bc_policy.pt'
-    torch.save({
-        'model_state_dict': policy.state_dict(),
-        'state_dim': state_dim,
-        'action_dim': action_dim,
-        'metrics': results['metrics']
-    }, checkpoint_path)
-    logger.info(f"Saved policy checkpoint to {checkpoint_path}")
-    
-    logger.info("=" * 80)
-    logger.info("BEHAVIORAL CLONING COMPLETE")
-    logger.info("=" * 80)
-    logger.info(f"Final train policy loss: {results['final_train_policy_loss']:.4f}")
-    logger.info(f"Final train value loss: {results['final_train_value_loss']:.4f}")
-    logger.info(f"Final train accuracy: {results['final_train_accuracy']:.4f}")
-    logger.info("")
-    
-    return policy, results
-
-
-def load_battle_json_strings(logs_dir: Path) -> List[str]:
-    """Load raw battle JSON strings from log files for environment evaluation."""
-    battle_jsons = []
-    
-    if logs_dir.is_dir():
-        for json_file in logs_dir.glob('*.json'):
-            try:
-                with open(json_file, 'r') as f:
-                    for line in f:
-                        try:
-                            line = line.strip()
-                            if line:
-                                entry = json.loads(line)
-                                if isinstance(entry, list):
-                                    # Handle batched format
-                                    for item in entry:
-                                        if 'state' in item:
-                                            battle_jsons.append(json.dumps(item['state']))
-                                elif isinstance(entry, dict) and 'state' in entry:
-                                    # Handle single entry format
-                                    battle_jsons.append(json.dumps(entry['state']))
-                        except json.JSONDecodeError:
-                            pass
-            except Exception as e:
-                logger.warning(f"Could not read battle file {json_file}: {e}")
-    else:
-        # Single file
-        try:
-            with open(logs_dir, 'r') as f:
-                for line in f:
-                    try:
-                        line = line.strip()
-                        if line:
-                            entry = json.loads(line)
-                            if isinstance(entry, list):
-                                for item in entry:
-                                    if 'state' in item:
-                                        battle_jsons.append(json.dumps(item['state']))
-                            elif isinstance(entry, dict) and 'state' in entry:
-                                battle_jsons.append(json.dumps(entry['state']))
-                    except json.JSONDecodeError:
-                        pass
-        except Exception as e:
-            logger.warning(f"Could not read battle file {logs_dir}: {e}")
-    
-    logger.info(f"Loaded {len(battle_jsons)} battle JSON strings for evaluation")
-    return battle_jsons
-
-
-def evaluate_policy_on_environment(
-    policy: BehavioralCloningPolicy,
-    battles: List[str],
-    num_episodes: int = 10,
-    device: str = 'cuda'
-) -> Dict[str, float]:
-    """Evaluate policy on environment using validation battle logs.
-    
-    Args:
-        policy: Trained BC policy
-        battles: List of battle JSON strings
-        num_episodes: Number of episodes to evaluate
-        device: Device to run on
-    
-    Returns:
-        Dictionary with evaluation metrics
-    """
-    logger.info("=" * 80)
-    logger.info("POLICY EVALUATION")
-    logger.info("=" * 80)
-    
-    policy.eval()
-    policy.to(device)
-    
-    env = StsBattleFromSavesEnvironment(battles=battles)
-    
-    # Validate action space match on first reset
-    test_obs, _ = env.reset()
-    env_action_space_size = test_obs['action_mask'].shape[0]
-    
-    if env_action_space_size != policy.action_dim:
-        logger.error(
-            f"Action space mismatch! Environment has {env_action_space_size} actions "
-            f"but policy was trained with {policy.action_dim} actions. "
-            f"The policy cannot generalize to this environment. "
-            f"Ensure the training data includes all action types from the environment."
-        )
-        return {}
-    
-    logger.info(f"Environment action space: {env_action_space_size}, Policy action space: {policy.action_dim}")
-    
-    episode_returns = []
-    episode_lengths = []
-    action_values = []
-    
-    for episode in range(min(num_episodes, len(battles))):
-        if episode > 0:  # Already reset once for validation
-            test_obs, _ = env.reset()
-        else:
-            test_obs = test_obs  # Use the obs from validation
-        
-        obs = test_obs
-        episode_return = 0.0
-        episode_length = 0
-        done = False
-        truncated = False
-        
-        while not (done or truncated) and episode_length < 500:
-            # Get action from policy
-            obs_tensor = torch.tensor(obs['observations'], dtype=torch.float32, device=device)
-            action_mask = torch.tensor(obs['action_mask'], dtype=torch.bool, device=device)
-            
-            with torch.no_grad():
-                logits, value = policy(obs_tensor.unsqueeze(0))
-                # Apply action mask: set invalid actions to very negative logits
-                logits = logits.clone()
-                logits[0, ~action_mask] = float('-inf')
-                probs = torch.softmax(logits, dim=-1)
-                action = torch.multinomial(probs, 1)[0].item()
-                action_value = value[0].item()
-            
-            # Take action
-            obs, reward, done, truncated, info = env.step(action)
-            episode_return += reward
-            episode_length += 1
-            action_values.append(action_value)
-        
-        episode_returns.append(episode_return)
-        episode_lengths.append(episode_length)
-        logger.info(f"Episode {episode + 1}: return={episode_return:.2f}, length={episode_length}")
-    
-    metrics = {
-        'mean_return': float(np.mean(episode_returns)) if episode_returns else 0.0,
-        'std_return': float(np.std(episode_returns)) if episode_returns else 0.0,
-        'mean_length': float(np.mean(episode_lengths)) if episode_lengths else 0.0,
-        'mean_value': float(np.mean(action_values)) if action_values else 0.0
-    }
-    
-    logger.info(f"Mean return: {metrics['mean_return']:.4f} +/- {metrics['std_return']:.4f}")
-    logger.info(f"Mean episode length: {metrics['mean_length']:.1f}")
-    logger.info(f"Mean value estimate: {metrics['mean_value']:.4f}")
-    logger.info("=" * 80)
-    
-    return metrics
+    parser.add_argument("--eval-battle-count", type=int, default=20,
+                        help="Number of held-out battles for the evaluation harness")
+    parser.add_argument("--teacher-sims", type=int, default=1000)
+    parser.add_argument("--mcts-sims", type=int, default=500)
+    parser.add_argument("--skip-teacher-eval", action="store_true")
+    parser.add_argument("--skip-mcts-eval", action="store_true",
+                        help="MCTS eval is the slowest of the three policies; skip for a quick BC-only check")
+    return parser
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Imitation learning + curriculum training"
-    )
-    
-    parser.add_argument(
-        '--logs',
-        type=Path,
-        required=True,
-        help='File or dir containing game logs'
-    )
+    args = build_arg_parser().parse_args()
 
-    parser.add_argument(
-        '--experiment-dir',
-        type=str,
-        required=True,
-        help='Experiment dir'
-    )
+    experiment_path = args.experiment_dir / args.experiment_name
+    experiment_path.mkdir(parents=True, exist_ok=True)
+    logger.info(f"Experiment path: {experiment_path}")
 
-    parser.add_argument(
-        '--experiment-name',
-        type=str,
-        default='imitation',
-        help='Experiment name'
-    )
-    parser.add_argument(
-        '--continue-experiment-dir',
-        help='Continue an existing experiment'
-    )
-    parser.add_argument(
-        '--bc-epochs',
-        type=int,
-        default=50,
-        help='Epochs for behavioral cloning training'
-    )
-    
-    parser.add_argument(
-        '--train-ratio',
-        type=float,
-        default=0.8,
-        help='Train/val split ratio'
-    )
-    
-    parser.add_argument(
-        '--batch-size',
-        type=int,
-        default=32,
-        help='Batch size for BC training'
-    )
-    
-    parser.add_argument(
-        '--eval-episodes',
-        type=int,
-        default=10,
-        help='Number of episodes for policy evaluation'
-    )
-    
-    parser.add_argument(
-        '--policy-loss-weight',
-        type=float,
-        default=1.0,
-        help='Weight for policy loss in combined objective'
-    )
-    
-    parser.add_argument(
-        '--value-loss-weight',
-        type=float,
-        default=0.5,
-        help='Weight for value loss in combined objective'
-    )
-    
-    args = parser.parse_args()
-    if args.continue_experiment_dir:
-        experiment_path = Path(args.continue_experiment_dir)
+    logger.info(f"Loading BC logs from {args.logs}")
+    if args.logs.is_dir():
+        pairs = GameLogLoader.load_from_directory(args.logs, value_discount_gamma=args.value_discount_gamma)
     else:
-        # Create experiment directory
-        experiment_path = Path(args.experiment_dir) / args.experiment_name / datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        os.makedirs(experiment_path, exist_ok=True)
-        logger.info(f"Experiment path: {experiment_path}")
+        pairs = GameLogLoader.load_from_json(args.logs, value_discount_gamma=args.value_discount_gamma)
+    logger.info(f"Loaded {len(pairs)} state-action pairs")
 
-        # Load data
-        train_pairs, val_pairs = load_and_prepare_data(args.logs, args.train_ratio)
-        
-    battle_jsons = load_battle_json_strings(args.logs)
-    if not battle_jsons:
-        logger.error("Could not load battle data. Exiting.")
-        return
+    train_pairs, val_pairs = GameLogLoader.split_dataset(pairs, args.train_ratio, split_by_seed=True)
+    logger.info(f"Train: {len(train_pairs)}  Val: {len(val_pairs)}")
 
-    test_env = StsBattleFromSavesEnvironment(battles=battle_jsons)
-    action_dim = test_env.action_space.shape[0]
-    logger.info(f"Environment action space size: {action_dim}")
-    
-    # Infer state_dim from data
-    sample_state = train_pairs[0].state
-    state_dim = len(sample_state)
-    logger.info(f"Inferred state_dim={state_dim} from training data")
-    
-    # Train behavioral cloning with value function
-    bc_policy, bc_results = train_behavioral_cloning(
-        train_pairs,
-        val_pairs,
-        state_dim=state_dim,
-        action_dim=action_dim,
-        num_epochs=args.bc_epochs,
-        batch_size=args.batch_size,
-        device="cuda" if torch.cuda.is_available() else "cpu",
-        experiment_path=experiment_path,
+    num_actions = train_pairs[0].mask.shape[0]
+
+    config = TrainingConfig(
+        encoder_arm=args.encoder_arm,
+        hidden_size=args.hidden_size,
+        num_trunk_layers=args.num_trunk_layers,
+        dropout=args.dropout,
+        learning_rate=args.learning_rate,
+        weight_decay=args.weight_decay,
         policy_loss_weight=args.policy_loss_weight,
-        value_loss_weight=args.value_loss_weight
+        value_loss_weight=args.value_loss_weight,
+        batch_size=args.batch_size,
+        max_epochs=args.max_epochs,
+        patience=args.patience,
+        seed=args.seed,
     )
-    
-    # Load battle JSON strings for environment evaluation
-    battle_jsons = load_battle_json_strings(args.logs)
-    
-    try:
-        eval_metrics = evaluate_policy_on_environment(
-            bc_policy,
-            battles=battle_jsons,
-            num_episodes=args.eval_episodes,
-            device="cuda" if torch.cuda.is_available() else "cpu"
-        )
-        
-        # Save evaluation metrics
-        with open(experiment_path / 'eval_metrics.json', 'w') as f:
-            json.dump(eval_metrics, f, indent=2)
-    except Exception as e:
-        logger.warning(f"Could not evaluate on environment: {e}")
-        eval_metrics = {}
-    
-    # Save summary
-    summary = {
-        'bc_training': bc_results,
-        'evaluation': eval_metrics,
-        'config': {
-            'state_dim': state_dim,
-            'action_dim': action_dim,
-            'bc_epochs': args.bc_epochs,
-            'train_ratio': args.train_ratio,
-            'batch_size': args.batch_size,
-            'policy_loss_weight': args.policy_loss_weight,
-            'value_loss_weight': args.value_loss_weight
-        }
-    }
-    
-    with open(experiment_path / 'summary.json', 'w') as f:
+
+    summary = run_training(
+        config, train_pairs, val_pairs, num_actions,
+        experiment_path=experiment_path,
+        resume_from=args.resume_from,
+        run_name=args.encoder_arm,
+    )
+    logger.info(f"Training complete. Best val value_loss={summary['best_val_value_loss']:.4f}")
+
+    net = load_trained_network(summary["checkpoint_path"], device="cpu")
+
+    if args.eval_battles is not None:
+        battles = args.eval_battles.read_text().splitlines()
+    else:
+        battles = load_prerecorded_battle(num_battles=None)
+    battles = battles[: args.eval_battle_count]
+    logger.info(f"Evaluating on {len(battles)} held-out battles")
+
+    eval_results = {}
+    eval_results["bc_greedy"] = evaluate_policy(
+        make_network_policy(net, deterministic=True), battles, label="bc_greedy")
+
+    if not args.skip_teacher_eval:
+        eval_results["scrum_teacher"] = evaluate_policy(
+            make_scrum_policy(num_simulations=args.teacher_sims), battles, label="scrum_teacher")
+
+    if not args.skip_mcts_eval:
+        eval_results["bc_mcts"] = evaluate_policy(
+            make_mcts_policy(net), battles, label="bc_mcts")
+
+    summary["evaluation"] = eval_results
+    import json
+    with open(experiment_path / "eval_summary.json", "w") as f:
         json.dump(summary, f, indent=2, default=str)
-    
+
+    logger.info("=" * 80)
+    logger.info("EVALUATION SUMMARY (win_rate / hp_preserved)")
+    for label, metrics in eval_results.items():
+        if metrics:
+            logger.info(f"  {label:15s} win_rate={metrics['win_rate']:.3f}  hp_preserved={metrics['mean_hp_preserved']:.3f}")
+    logger.info("=" * 80)
     logger.info(f"Experiment completed. Results saved to {experiment_path}")
+
 
 if __name__ == "__main__":
     main()

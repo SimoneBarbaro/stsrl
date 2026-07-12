@@ -21,6 +21,7 @@ import numpy as np
 import torch
 import stsrl.slaythespire as sts
 from stsrl.game_encoding import StsEncodings
+from stsrl.models.battle_policy_value_network import masked_softmax
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +174,12 @@ class AlphaZeroMCTS:
         """
         self.value_network = value_network
         self.network = value_network  # Alias for compatibility
+        # Inference during search must be deterministic: leaving the network
+        # in train() mode leaves dropout active, so repeated evaluations of
+        # the same state would return different priors/values within one
+        # search tree, corrupting PUCT selection and value backups.
+        if hasattr(self.value_network, "eval"):
+            self.value_network.eval()
         self.config = config or MCTSConfig()
         self.rand_gen = random.Random(self.config.seed)
         np.random.seed(self.config.seed)
@@ -316,37 +323,34 @@ class AlphaZeroMCTS:
         self._backup(sim_path, action_path, leaf_value)
     
     def _initialize_node(self, node: Node, state: sts.BattleContext):
-        """Initialize node with network priors."""
+        """Initialize node with network priors.
+
+        The network (`BattlePolicyValueNetwork`) returns raw policy **logits**,
+        not probabilities — masking then renormalizing raw logits (the old
+        behavior here) is mathematically wrong for values that can be negative.
+        A masked softmax over legal actions is the correct way to turn logits
+        into a prior distribution.
+        """
         if node.is_expanded():
             return
-        
+
         # Get state vector
         obs = self._get_state_vector(state)
-        
+        legal_mask = np.asarray(state.get_valid_actions_mask(), dtype=bool)
+
         # Network inference
         with torch.no_grad():
-            obs_tensor = torch.FloatTensor(obs).unsqueeze(0).to(self.value_network.device if hasattr(self.value_network, 'device') else 'cpu')
-            policy, value = self.value_network(obs_tensor)
-            policy = policy[0].cpu().numpy()
+            device = self.value_network.device if hasattr(self.value_network, 'device') else 'cpu'
+            obs_tensor = torch.FloatTensor(obs).unsqueeze(0).to(device)
+            mask_tensor = torch.from_numpy(legal_mask).unsqueeze(0).to(device)
+            logits, value = self.value_network(obs_tensor)
+            policy = masked_softmax(logits, mask_tensor)[0].cpu().numpy()
             value = value[0].item()
-        
-        # Apply legal action mask
-        legal_actions = state.get_available_actions()
-        legal_mask = np.zeros(StsEncodings.encodingInstance.battle_action_space_size)
-        for action in legal_actions:
-            action_idx = StsEncodings.encode_battle_action(action)
-            if action_idx < len(legal_mask):
-                legal_mask[action_idx] = 1.0
-        
-        # Mask illegal actions and normalize
-        policy = policy * legal_mask
-        policy_sum = policy.sum()
-        if policy_sum > 0:
-            policy = policy / policy_sum
-        else:
-            # Fallback: uniform over legal actions
-            policy = legal_mask / (legal_mask.sum() + 1e-8)
-        
+
+        if policy.sum() <= 0:
+            # Fallback: uniform over legal actions (e.g. all-illegal edge case).
+            policy = legal_mask.astype(np.float32) / (legal_mask.sum() + 1e-8)
+
         node.policy_prior = policy
         node.value_prior = float(np.clip(value, -1.0, 1.0))
     
@@ -429,13 +433,17 @@ class AlphaZeroMCTS:
         return state.outcome != sts.BattleOutcome.UNDECIDED
     
     def _evaluate_terminal_state(self, state: sts.BattleContext) -> float:
-        """Evaluate a terminal state."""
+        """Evaluate a terminal state.
+
+        Matches `stsrl.imitation.trajectories.trajectory_value` (the target the
+        value network is trained against) so real terminal backups and
+        network-predicted `value_prior`s sit on the same [-1, 1] scale: -1 on
+        a loss, HP preserved otherwise.
+        """
         if state.outcome == sts.BattleOutcome.PLAYER_VICTORY:
-            # Reward for winning with high HP
             hp_ratio = state.player.hp / max(state.player.max_hp, 1.0)
-            return 1.0 + hp_ratio * 0.5
+            return float(min(1.0, hp_ratio))
         else:
-            # Penalty for losing
             return -1.0
     
     def _backup(self, path: List[Node], action_path: List[Any], value: float):

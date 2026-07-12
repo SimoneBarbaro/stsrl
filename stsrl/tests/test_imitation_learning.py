@@ -1,755 +1,216 @@
-"""Unit tests for imitation learning module."""
+"""Unit tests for the behavioral-cloning module.
+
+These tests exercise the real C++ sim (`stsrl.slaythespire` must be built) and
+a small slice of the recorded battle log, rather than mocking `GameContext`/
+`BattleContext` — the module now depends on real value/mask computation
+(`bc.get_valid_actions_mask()`, `StsEncodings.encode_battle`) that isn't
+meaningfully mockable.
+"""
+import itertools
+import json
+from pathlib import Path
 
 import pytest
 import torch
-import torch.nn as nn
-from pathlib import Path
-import tempfile
-import json
-from unittest.mock import patch, MagicMock
-
-from stsrl.imitation import (
-    BehavioralCloningPolicy,
-    BehavioralCloningTrainer,
-    GameStateActionPair,
-    GameLogDataset,
-    GameLogLoader
-)
 from torch.utils.data import DataLoader
 
+from stsrl.imitation import (
+    BehavioralCloningTrainer,
+    GameLogDataset,
+    GameLogLoader,
+    GameStateActionPair,
+)
+from stsrl.imitation.trajectories import (
+    discounted_return_to_go,
+    group_trajectories,
+    load_records,
+    trajectory_value,
+)
+from stsrl.models.battle_policy_value_network import BattlePolicyValueNetwork
 
-# Helper function to create mock game state data that will pass initialization
-def create_mock_game_state_dict():
-    """Create a minimal valid game state dictionary for testing."""
-    return {
-        "combat_state": {
-            "player": {"current_hp": 100, "max_hp": 100, "block": 0, "energy": 3},
-            "monsters": [{"current_hp": 50, "max_hp": 50, "block": 0, "intent": "ATTACK"}],
-            "hand": [],
-            "draw_pile": [],
-            "discard_pile": [],
-            "exhaust_pile": [],
-            "turn": 1
-        },
-        "screen_type": "COMBAT",
-        "choice_list": [0, 1, 2]
-    }
+REAL_LOG = Path(__file__).resolve().parents[2] / "resources" / "imitation" / "battle_logs_A0.log"
 
 
-@pytest.fixture
-def mock_game_context():
-    """Mock game context to avoid actual game initialization in tests."""
-    with patch('stsrl.imitation.behavioral_cloning.sts.GameContext') as mock_gc_class, \
-         patch('stsrl.imitation.behavioral_cloning.sts.BattleContext') as mock_bc_class:
-        
-        # Mock GameContext
-        mock_gc = MagicMock()
-        mock_gc_class.return_value = mock_gc
-        
-        # Mock BattleContext
-        mock_bc = MagicMock()
-        mock_bc_class.return_value = mock_bc
-        
-        yield mock_gc, mock_bc
+def _skip_if_missing_log():
+    if not REAL_LOG.exists():
+        pytest.skip(f"Recorded battle log not found at {REAL_LOG}")
+
+
+@pytest.fixture(scope="module")
+def small_log_file(tmp_path_factory):
+    """A tiny JSONL slice of the real recorded log, fast to load repeatedly."""
+    _skip_if_missing_log()
+    tmp_dir = tmp_path_factory.mktemp("bc_logs")
+    out = tmp_dir / "small_battle_logs.log"
+    with open(REAL_LOG, "r") as src, open(out, "w") as dst:
+        for line in itertools.islice(src, 400):
+            dst.write(line)
+    return out
+
+
+@pytest.fixture(scope="module")
+def small_pairs(small_log_file):
+    pairs = GameLogLoader.load_from_json(small_log_file)
+    if len(pairs) < 10:
+        pytest.skip("Not enough parseable state-action pairs in the log slice")
+    return pairs
+
+
+class TestTrajectories:
+    def test_group_trajectories_and_value(self, small_log_file):
+        records = load_records(small_log_file)
+        assert len(records) > 0
+        trajs = group_trajectories(records)
+        assert len(trajs) > 0
+        for traj in trajs:
+            assert len(traj) >= 1
+            v = trajectory_value(traj)
+            assert -1.0 <= v <= 1.0
+
+    def test_discounted_return_to_go(self, small_log_file):
+        records = load_records(small_log_file)
+        trajs = group_trajectories(records)
+        for traj in trajs:
+            z = trajectory_value(traj)
+            targets = discounted_return_to_go(traj, gamma=0.98)
+
+            assert len(targets) == len(traj)
+            # Terminal state's target must equal the undiscounted outcome exactly.
+            assert targets[-1] == pytest.approx(z)
+            # Discounting can only shrink magnitude toward 0, never overshoot it.
+            for t in targets:
+                assert abs(t) <= abs(z) + 1e-9
+                assert -1.0 <= t <= 1.0
+            if len(traj) > 1 and abs(z) > 1e-9:
+                # Earlier states are discounted more (further from the outcome).
+                assert abs(targets[0]) <= abs(targets[-1]) + 1e-9
+
+    def test_discounted_return_to_go_gives_distinct_targets_within_a_trajectory(self, small_log_file):
+        # The whole point of return-to-go targets is to stop assigning one
+        # constant label to every state in a multi-step battle (which is what
+        # caused the value head to overfit on trajectory identity).
+        records = load_records(small_log_file)
+        trajs = [t for t in group_trajectories(records) if len(t) >= 5]
+        if not trajs:
+            pytest.skip("No trajectory with >=5 states in this log slice")
+        traj = trajs[0]
+        targets = discounted_return_to_go(traj, gamma=0.98)
+        assert len(set(targets)) > 1
 
 
 class TestGameStateActionPair:
-    """Test GameStateActionPair class."""
-    
-    def test_creation(self, mock_game_context):
-        """Test creating a state-action pair."""
-        mock_gc, mock_bc = mock_game_context
-        with patch('stsrl.imitation.behavioral_cloning.StsEncodings.encode_battle') as mock_encode:
-            mock_encode.return_value = [0.0] * 100  # Return valid encoded state
-            
-            state = create_mock_game_state_dict()
-            action = 2
-            pair = GameStateActionPair(state, action)
-            
-            assert pair.action == action
-            assert len(pair.state) == 100
-    
-    def test_from_log_entry(self, mock_game_context):
-        """Test creating from log entry."""
-        mock_gc, mock_bc = mock_game_context
-        with patch('stsrl.imitation.behavioral_cloning.StsEncodings.encode_battle') as mock_encode:
-            mock_encode.return_value = [1.0, 2.0, 3.0] * 10  # Return valid encoded state
-            
-            state = create_mock_game_state_dict()
-            action = 3
-            pair = GameStateActionPair.from_log_entry(state, action)
-            
-            assert pair.action == action
-            assert len(pair.state) == 30
+    def test_shapes_and_ranges(self, small_pairs):
+        pair = small_pairs[0]
+        assert pair.state.ndim == 1
+        assert pair.state.dtype.kind == "f"
+        # Normalized against battle observation maximums, so values should be
+        # roughly bounded (allow slack for any off-by-one max-value edge cases).
+        assert pair.state.min() >= -1e-3
+        assert pair.mask.dtype == bool
+        assert pair.mask.shape[0] > 0
+        assert isinstance(pair.action, int)
+        assert -1.0 <= pair.value_target <= 1.0
 
-
-@pytest.fixture
-def dataset_pairs(mock_game_context):
-    """Create test data."""
-    mock_gc, mock_bc = mock_game_context
-    with patch('stsrl.imitation.behavioral_cloning.StsEncodings.encode_battle') as mock_encode:
-        # Make each encoded state have a different size/pattern
-        mock_encode.side_effect = [
-            [1.0] * 50,  # First pair
-            [2.0] * 50,  # Second pair
-            [3.0] * 50,  # Third pair
-        ]
-        
-        state_dict = create_mock_game_state_dict()
-        pairs = [
-            GameStateActionPair(state_dict, 0),
-            GameStateActionPair(state_dict, 1),
-            GameStateActionPair(state_dict, 2),
-        ]
-        return pairs
+    def test_action_is_legal_under_its_own_mask(self, small_pairs):
+        # The recorded action was actually executed by the teacher, so it must
+        # be legal under the mask computed from that same state.
+        for pair in small_pairs[:20]:
+            assert pair.mask[pair.action], "recorded action was not legal under its own state mask"
 
 
 class TestGameLogDataset:
-    """Test GameLogDataset class."""
-    
-    def test_length(self, dataset_pairs):
-        """Test dataset length."""
-        dataset = GameLogDataset(dataset_pairs)
-        assert len(dataset) == 3
-    
-    def test_getitem(self, dataset_pairs):
-        """Test getting items from dataset."""
-        dataset = GameLogDataset(dataset_pairs)
-        state_tensor, action = dataset[0]
-        
-        assert isinstance(state_tensor, torch.Tensor)
+    def test_len_and_getitem(self, small_pairs):
+        dataset = GameLogDataset(small_pairs)
+        assert len(dataset) == len(small_pairs)
+
+        state, mask, action, value_target = dataset[0]
+        assert isinstance(state, torch.Tensor)
+        assert isinstance(mask, torch.Tensor)
+        assert mask.dtype == torch.bool
         assert isinstance(action, int)
-        assert action == 0
-    
-    def test_state_encoding(self, dataset_pairs):
-        """Test state encoding."""
-        dataset = GameLogDataset(dataset_pairs)
-        state_tensor, _ = dataset[0]
-        
-        # Should have encoded states of size 50 (from mock_encode.side_effect)
-        assert len(state_tensor) == 50
-        assert abs(state_tensor[0].item() - 1.0) < 1e-6
-    
-    def test_custom_encoder(self, dataset_pairs):
-        """Test that dataset works with state pairs."""
-        dataset = GameLogDataset(dataset_pairs)
-        state_tensor, action = dataset[0]
-        
-        assert isinstance(state_tensor, torch.Tensor)
-        assert isinstance(action, int)
-
-
-@pytest.fixture
-def policy():
-    """Create test policy without battle embedding."""
-    policy = BehavioralCloningPolicy(
-        state_dim=10,
-        action_dim=5,
-        hidden_sizes=[32, 16]
-    )
-    # Remove the embedding module and replace with direct input
-    from torch import nn
-    layers = [nn.Linear(10, 32), nn.ReLU(), nn.Dropout(0.1),
-              nn.Linear(32, 16), nn.ReLU(), nn.Dropout(0.1)]
-    policy.shared_net = nn.Sequential(*layers)
-    return policy
-
-
-class TestBehavioralCloningPolicy:
-    """Test BehavioralCloningPolicy class."""
-    
-    def test_forward(self, policy):
-        """Test forward pass."""
-        state = torch.randn(4, 10)  # Batch of 4 states
-        logits, values = policy(state)
-        
-        assert logits.shape == (4, 5)
-        assert values.shape == (4,)
-    
-    def test_action_probabilities(self, policy):
-        """Test probability computation."""
-        state = torch.randn(2, 10)
-        probs = policy.get_action_probabilities(state)
-        
-        assert probs.shape == (2, 5)
-        # Check probabilities sum to 1
-        assert torch.allclose(probs.sum(dim=1), torch.ones(2))
-        # Check all probabilities are in [0, 1]
-        assert (probs >= 0).all() and (probs <= 1).all()
-    
-    def test_get_value(self, policy):
-        """Test getting value estimates."""
-        state = torch.randn(2, 10)
-        values = policy.get_value(state)
-        
-        assert values.shape == (2,)
-    
-    def test_get_action(self, policy):
-        """Test getting single action."""
-        state = torch.randn(10)
-        action = policy.get_action(state, deterministic=True)
-        
-        assert isinstance(action, int)
-        assert action >= 0
-        assert action < 5
-    
-    def test_get_action_batch(self, policy):
-        """Test getting action from batched state."""
-        state = torch.randn(4, 10)
-        action = policy.get_action(state, deterministic=True)
-        
-        # Should return single action even with batched input
-        assert isinstance(action, int)
-
-
-@pytest.fixture
-def trainer_data(mock_game_context):
-    """Create test trainer and data."""
-    from torch import nn
-    mock_gc, mock_bc = mock_game_context
-    
-    # Create policy without battle embedding - use encoded state size of 50
-    pol = BehavioralCloningPolicy(state_dim=10, action_dim=5)
-    layers = [nn.Linear(50, 32), nn.ReLU(), nn.Dropout(0.1),
-              nn.Linear(32, 16), nn.ReLU(), nn.Dropout(0.1)]
-    pol.shared_net = nn.Sequential(*layers)
-    # Recreate heads with correct input size
-    pol.policy_head = nn.Linear(16, 5)
-    pol.value_head = nn.Linear(16, 1)
-    
-    train = BehavioralCloningTrainer(
-        pol,
-        learning_rate=1e-3,
-        device='cpu'
-    )
-    
-    # Create simple dataset with mocked initialization (encoded size = 50)
-    with patch('stsrl.imitation.behavioral_cloning.StsEncodings.encode_battle') as mock_encode:
-        mock_encode.side_effect = [
-            [float(j % 5)] * 50 for j in range(100)
-        ]
-        
-        state_dict = create_mock_game_state_dict()
-        pairs = [
-            GameStateActionPair(state_dict, j % 5)
-            for j in range(100)
-        ]
-    
-    return {'policy': pol, 'trainer': train, 'pairs': pairs}
-
-
-class TestBehavioralCloningTrainer:
-    """Test BehavioralCloningTrainer class."""
-    
-    def test_initialization(self, trainer_data):
-        """Test trainer initialization."""
-        trainer = trainer_data['trainer']
-        assert trainer.learning_rate == 1e-3
-        assert trainer.device == 'cpu'
-        assert trainer.optimizer is not None
-    
-    def test_train_epoch(self, trainer_data):
-        """Test single training epoch."""
-        trainer = trainer_data['trainer']
-        pairs = trainer_data['pairs']
-        dataset = GameLogDataset(pairs)
-        dataloader = DataLoader(dataset, batch_size=16)
-        
-        metrics = trainer.train_epoch(dataloader)
-        
-        assert 'policy_loss' in metrics
-        assert 'value_loss' in metrics
-        assert 'total_loss' in metrics
-        assert 'accuracy' in metrics
-        assert metrics['policy_loss'] > 0
-        assert metrics['value_loss'] >= 0
-        assert metrics['accuracy'] >= 0
-        assert metrics['accuracy'] <= 1
-    
-    def test_train(self, trainer_data):
-        """Test full training loop."""
-        trainer = trainer_data['trainer']
-        pairs = trainer_data['pairs']
-        dataset = GameLogDataset(pairs)
-        dataloader = DataLoader(dataset, batch_size=16)
-        
-        results = trainer.train(
-            dataloader,
-            val_loader=None,
-            num_epochs=3,
-            patience=10
-        )
-        
-        assert 'metrics' in results
-        assert 'final_train_policy_loss' in results
-        assert 'final_train_value_loss' in results
-        assert 'final_train_accuracy' in results
-        
-        # Losses should be tracked
-        assert len(results['metrics']['policy_loss']) > 0
-        assert len(results['metrics']['value_loss']) > 0
-    
-    def test_evaluate(self, trainer_data):
-        """Test evaluation."""
-        trainer = trainer_data['trainer']
-        pairs = trainer_data['pairs']
-        dataset = GameLogDataset(pairs)
-        dataloader = DataLoader(dataset, batch_size=16)
-        
-        eval_metrics = trainer.evaluate(dataloader)
-        
-        assert 'policy_loss' in eval_metrics
-        assert 'value_loss' in eval_metrics
-        assert 'total_loss' in eval_metrics
-        assert 'accuracy' in eval_metrics
-
-
-@pytest.fixture
-def temp_log_dir(mock_game_context):
-    """Create test log files."""
-    mock_gc, mock_bc = mock_game_context
-    
-    temp_dir = tempfile.TemporaryDirectory()
-    log_dir = Path(temp_dir.name)
-    
-    # Create test log file with mock game state data
-    state_dict = create_mock_game_state_dict()
-    log_data = [
-        {"state": state_dict, "action_idx": 0},
-        {"state": state_dict, "action_idx": 1},
-        {"state": state_dict, "action_idx": 2},
-    ]
-    
-    with open(log_dir / "test_log.json", "w") as f:
-        # Write as JSONL (one object per line)
-        for item in log_data:
-            f.write(json.dumps(item) + "\n")
-    
-    yield log_dir, log_data
-    temp_dir.cleanup()
+        assert isinstance(value_target, float)
 
 
 class TestGameLogLoader:
-    """Test GameLogLoader class."""
-    
-    def test_load_from_json(self, temp_log_dir, mock_game_context):
-        """Test loading from JSON file."""
-        mock_gc, mock_bc = mock_game_context
-        log_dir, _ = temp_log_dir
-        
-        with patch('stsrl.imitation.behavioral_cloning.StsEncodings.encode_battle') as mock_encode:
-            mock_encode.side_effect = [
-                [float(i)] * 30 for i in range(10)  # Provide enough encoded states
-            ]
-            pairs = GameLogLoader.load_from_json(log_dir / "test_log.json")
-            
-            assert len(pairs) == 3
-            assert pairs[0].action == 0
-            assert pairs[1].action == 1
-            assert pairs[2].action == 2
-    
-    def test_load_from_directory(self, temp_log_dir, mock_game_context):
-        """Test loading from directory."""
-        mock_gc, mock_bc = mock_game_context
-        log_dir, log_data = temp_log_dir
-        # Create additional log files
-        with open(log_dir / "test_log2.json", "w") as f:
-            for item in log_data:
-                f.write(json.dumps(item) + "\n")
-        
-        with patch('stsrl.imitation.behavioral_cloning.StsEncodings.encode_battle') as mock_encode:
-            mock_encode.side_effect = [
-                [float(i)] * 30 for i in range(20)  # Provide enough encoded states
-            ]
-            pairs = GameLogLoader.load_from_directory(log_dir)
-            
-            # Should load from both files
-            assert len(pairs) == 6
-    
-    def test_split_dataset(self, temp_log_dir, mock_game_context):
-        """Test splitting dataset."""
-        mock_gc, mock_bc = mock_game_context
-        log_dir, _ = temp_log_dir
-        
-        with patch('stsrl.imitation.behavioral_cloning.StsEncodings.encode_battle') as mock_encode:
-            mock_encode.side_effect = [
-                [float(i)] * 30 for i in range(10)
-            ]
-            pairs = GameLogLoader.load_from_json(log_dir / "test_log.json")
-            # Use random split for tests since test data has no seeds
-            train_pairs, val_pairs = GameLogLoader.split_dataset(pairs, train_ratio=0.66, split_by_seed=False)
-            
-            # Check split ratio
-            assert len(train_pairs) + len(val_pairs) == len(pairs)
-            # With only 3 items, either split is valid (1-2 or 2-1)
-            assert len(train_pairs) >= 1 and len(val_pairs) >= 1
+    def test_load_from_json(self, small_log_file):
+        pairs = GameLogLoader.load_from_json(small_log_file)
+        assert len(pairs) > 0
+
+    def test_split_by_seed_no_overlap(self, small_pairs):
+        train_pairs, val_pairs = GameLogLoader.split_dataset(small_pairs, train_ratio=0.7, split_by_seed=True)
+        assert len(train_pairs) > 0
+        assert len(val_pairs) > 0
+        train_seeds = {p.seed for p in train_pairs}
+        val_seeds = {p.seed for p in val_pairs}
+        assert train_seeds.isdisjoint(val_seeds)
+
+    def test_split_random(self, small_pairs):
+        train_pairs, val_pairs = GameLogLoader.split_dataset(small_pairs, train_ratio=0.8, split_by_seed=False)
+        assert len(train_pairs) + len(val_pairs) == len(small_pairs)
 
 
-class TestIntegration:
-    """Integration tests."""
-    
-    def test_full_training_pipeline(self, mock_game_context):
-        """Test complete training pipeline."""
-        from torch import nn
-        
-        mock_gc, mock_bc = mock_game_context
-        
-        # Create dataset with mock initialization - encoded size will be 50
-        with patch('stsrl.imitation.behavioral_cloning.StsEncodings.encode_battle') as mock_encode:
-            mock_encode.side_effect = [
-                [float(i % 3)] * 50 for i in range(100)
-            ]
-            
-            state_dict = create_mock_game_state_dict()
-            pairs = [
-                GameStateActionPair(state_dict, i % 3)
-                for i in range(100)
-            ]
-        
-        # Split dataset (use random split for tests since test data has no seeds)
-        train_pairs, val_pairs = GameLogLoader.split_dataset(pairs, train_ratio=0.8, split_by_seed=False)
-        
-        # Create dataloaders
-        train_dataset = GameLogDataset(train_pairs)
-        val_dataset = GameLogDataset(val_pairs)
-        train_loader = DataLoader(train_dataset, batch_size=16)
-        val_loader = DataLoader(val_dataset, batch_size=16)
-        
-        # Create and train policy with correct input size for encoded states (50)
-        policy = BehavioralCloningPolicy(state_dim=50, action_dim=3)
-        policy.shared_net = nn.Sequential(
-            nn.Linear(50, 16), nn.ReLU(), nn.Dropout(0.1),
-            nn.Linear(16, 8), nn.ReLU(), nn.Dropout(0.1)
-        )
-        policy.policy_head = nn.Linear(8, 3)
-        policy.value_head = nn.Linear(8, 1)
-        trainer = BehavioralCloningTrainer(policy, learning_rate=1e-2)
-        
-        results = trainer.train(
-            train_loader,
-            val_loader=val_loader,
-            num_epochs=5,
-            patience=10
-        )
-        
-        # Check results
-        assert 'metrics' in results
-        assert results['final_train_accuracy'] > 0.3
-    
-    def test_policy_inference_after_training(self, mock_game_context):
-        """Test that trained policy can make inferences."""
-        from torch import nn
-        
-        mock_gc, mock_bc = mock_game_context
-        
-        # Create simple dataset - encoded size will be 40
-        with patch('stsrl.imitation.behavioral_cloning.StsEncodings.encode_battle') as mock_encode:
-            mock_encode.side_effect = [
-                [float(i % 3)] * 40 for i in range(100)
-            ]
-            
-            state_dict = create_mock_game_state_dict()
-            pairs = [
-                GameStateActionPair(state_dict, int(i % 3))
-                for i in range(100)
-            ]
-        
-        dataset = GameLogDataset(pairs)
-        dataloader = DataLoader(dataset, batch_size=16)
-        
-        # Use correct state_dim matching encoded size (40)
-        policy = BehavioralCloningPolicy(state_dim=40, action_dim=3)
-        policy.shared_net = nn.Sequential(
-            nn.Linear(40, 8), nn.ReLU(),
-            nn.Linear(8, 4), nn.ReLU()
-        )
-        policy.policy_head = nn.Linear(4, 3)
-        policy.value_head = nn.Linear(4, 1)
-        trainer = BehavioralCloningTrainer(policy)
-        
-        trainer.train(dataloader, num_epochs=10)
-        
-        # Test inference
-        test_state = torch.tensor([1.0] * 40)
-        action = policy.get_action(test_state, deterministic=True)
-        
-        assert action in [0, 1, 2]
-    
-    def test_value_function_training(self, mock_game_context):
-        """Test that value function is trained alongside policy."""
-        from torch import nn
-        
-        mock_gc, mock_bc = mock_game_context
-        
-        # Create dataset with mocked initialization - encoded size will be 50
-        with patch('stsrl.imitation.behavioral_cloning.StsEncodings.encode_battle') as mock_encode:
-            mock_encode.side_effect = [
-                [float(i)] * 50 for i in range(100)
-            ]
-            
-            state_dict = create_mock_game_state_dict()
-            pairs = [
-                GameStateActionPair(state_dict, i % 3)
-                for i in range(100)
-            ]
-        
-        dataset = GameLogDataset(pairs)
-        dataloader = DataLoader(dataset, batch_size=16)
-        
-        # Use correct state_dim matching encoded size (50)
-        policy = BehavioralCloningPolicy(state_dim=50, action_dim=3)
-        policy.shared_net = nn.Sequential(
-            nn.Linear(50, 16), nn.ReLU(),
-            nn.Linear(16, 8), nn.ReLU()
-        )
-        policy.policy_head = nn.Linear(8, 3)
-        policy.value_head = nn.Linear(8, 1)
-        trainer = BehavioralCloningTrainer(policy, value_loss_weight=0.5)
-        
-        results = trainer.train(dataloader, num_epochs=5)
-        
-        # Check that value loss is tracked
-        assert len(results['metrics']['value_loss']) > 0
-        # Value loss should be non-negative
-        assert all(v >= 0 for v in results['metrics']['value_loss'])
-    
-    def test_policy_value_estimates(self, mock_game_context):
-        """Test that policy provides value estimates."""
-        from torch import nn
-        
-        mock_gc, mock_bc = mock_game_context
-        
-        # Create dataset with mocked initialization - encoded size will be 35
-        with patch('stsrl.imitation.behavioral_cloning.StsEncodings.encode_battle') as mock_encode:
-            mock_encode.side_effect = [
-                [float(i)] * 35 for i in range(50)
-            ]
-            
-            state_dict = create_mock_game_state_dict()
-            pairs = [
-                GameStateActionPair(state_dict, i % 2)
-                for i in range(50)
-            ]
-        
-        dataset = GameLogDataset(pairs)
-        dataloader = DataLoader(dataset, batch_size=16)
-        
-        # Use correct state_dim matching encoded size (35)
-        policy = BehavioralCloningPolicy(state_dim=35, action_dim=2)
-        policy.shared_net = nn.Sequential(
-            nn.Linear(35, 8), nn.ReLU(),
-            nn.Linear(8, 4), nn.ReLU()
-        )
-        policy.policy_head = nn.Linear(4, 2)
-        policy.value_head = nn.Linear(4, 1)
-        trainer = BehavioralCloningTrainer(policy)
-        trainer.train(dataloader, num_epochs=3)
-        
-        # Test that we can get value estimates
-        test_state = torch.tensor([[1.0] * 35, [2.0] * 35])
-        values = policy.get_value(test_state)
-        
-        assert values.shape == (2,)
-        assert values.dtype == torch.float32
+class TestBehavioralCloningTrainer:
+    @pytest.fixture
+    def trainer_and_loader(self, small_pairs):
+        action_dim = max(p.mask.shape[0] for p in small_pairs)
+        net = BattlePolicyValueNetwork(num_actions=action_dim, hidden_size=32, num_trunk_layers=1)
+        trainer = BehavioralCloningTrainer(net, learning_rate=1e-3, device="cpu")
+        dataset = GameLogDataset(small_pairs)
+        loader = DataLoader(dataset, batch_size=16, shuffle=True)
+        return trainer, loader
+
+    def test_train_epoch_returns_expected_diagnostics(self, trainer_and_loader):
+        trainer, loader = trainer_and_loader
+        metrics = trainer.train_epoch(loader)
+
+        for key in (
+            "policy_loss", "value_loss", "total_loss",
+            "top1_accuracy", "top3_accuracy", "majority_baseline",
+            "value_mse", "value_correlation", "per_action_type_accuracy",
+        ):
+            assert key in metrics
+
+        assert metrics["policy_loss"] >= 0
+        assert metrics["value_loss"] >= 0
+        assert 0.0 <= metrics["top1_accuracy"] <= 1.0
+        assert 0.0 <= metrics["top3_accuracy"] <= 1.0
+        assert metrics["top1_accuracy"] <= metrics["top3_accuracy"] + 1e-6
+
+    def test_evaluate_does_not_update_weights(self, trainer_and_loader):
+        trainer, loader = trainer_and_loader
+        before = [p.clone() for p in trainer.policy.parameters()]
+        trainer.evaluate(loader)
+        after = list(trainer.policy.parameters())
+        assert all(torch.equal(b, a) for b, a in zip(before, after))
+
+    def test_training_reduces_loss(self, trainer_and_loader):
+        trainer, loader = trainer_and_loader
+        first = trainer.train_epoch(loader)["total_loss"]
+        for _ in range(10):
+            last = trainer.train_epoch(loader)["total_loss"]
+        assert last <= first  # not strict monotonic, but should trend down over 10 epochs
 
 
-class TestActionMaskHandling:
-    """Test action mask handling in policy evaluation."""
-    
-    def test_action_mask_shape_consistency(self, mock_game_context):
-        """Test that action logits match action mask dimensions."""
-        mock_gc, mock_bc = mock_game_context
-        
-        # Just check that the policy is initialized with correct action_dim
-        # without calling forward (which requires proper state size)
-        policy = BehavioralCloningPolicy(state_dim=100, action_dim=84)
-        
-        # Verify action space is correctly set
-        assert policy.action_dim == 84
-        assert policy.state_dim == 100
-        
-        # Verify output layers have correct dimensions
-        assert policy.policy_head.out_features == 84
-        assert policy.value_head.out_features == 1
-    
-    def test_action_mask_application(self):
-        """Test that action mask correctly filters invalid actions."""
-        batch_size = 2
-        action_dim = 10
-        
-        # Create mock logits
-        logits = torch.randn(batch_size, action_dim)
-        
-        # Create action masks (some actions invalid)
-        action_masks = torch.tensor([
-            [True, True, False, False, True, True, True, False, False, True],  # 6 valid actions
-            [True, False, True, False, True, False, True, False, True, False]   # 5 valid actions
-        ], dtype=torch.bool)
-        
-        # Apply mask
-        masked_logits = logits.clone()
-        masked_logits[~action_masks] = float('-inf')
-        
-        # Softmax should give 0 probability to invalid actions
-        probs = torch.softmax(masked_logits, dim=-1)
-        
-        # Check that invalid actions have 0 probability
-        assert torch.all(probs[0, 2] == 0.0)  # Invalid action
-        assert torch.all(probs[0, 3] == 0.0)  # Invalid action
-        assert torch.all(probs[0, 0] > 0.0)   # Valid action
-        
-        # Probabilities for valid actions sum to 1
-        assert torch.allclose(torch.sum(probs[0]), torch.tensor(1.0), atol=1e-5)
-        assert torch.allclose(torch.sum(probs[1]), torch.tensor(1.0), atol=1e-5)
-    
-    def test_mismatched_action_space_detection(self, mock_game_context):
-        """Test that mismatched action spaces can be detected."""
-        mock_gc, mock_bc = mock_game_context
-        
-        # Train with action_dim = 50
-        policy = BehavioralCloningPolicy(state_dim=100, action_dim=50)
-        
-        # Create action_mask with different size (146)
-        action_mask = torch.ones(146, dtype=torch.bool)
-        
-        # This should catch the shape mismatch
-        # Policy outputs 50 actions but mask has 146
-        assert policy.action_dim == 50
-        assert action_mask.shape[0] == 146
-        assert policy.action_dim != action_mask.shape[0], "Action space mismatch should be detected"
+class TestMaskedLossExcludesDeadStates:
+    def test_single_legal_action_states_excluded_from_policy_loss(self, small_pairs):
+        # Synthesize a batch that's entirely single-legal-action states; the
+        # policy loss denominator should degrade to the safety floor (no NaN),
+        # and policy_n should reflect zero eligible states.
+        import copy
+        import numpy as np
 
+        dead_pairs = []
+        for p in small_pairs[:5]:
+            dp = copy.deepcopy(p)
+            dp.mask[:] = False
+            dp.mask[dp.action] = True  # only the taken action is legal
+            dead_pairs.append(dp)
 
-class TestEnvironmentEvaluation:
-    """Test policy evaluation on environment."""
-    
-    def test_policy_initialization_shape(self, mock_game_context):
-        """Test that policy dimensions match inferred values."""
-        mock_gc, mock_bc = mock_game_context
-        
-        with patch('stsrl.imitation.behavioral_cloning.StsEncodings.encode_battle') as mock_encode:
-            mock_encode.side_effect = [
-                [float(i % 3)] * 50 for i in range(100)  # Use standard encoded size
-            ]
-            
-            state_dict = create_mock_game_state_dict()
-            pairs = [
-                GameStateActionPair(state_dict, i % 3)
-                for i in range(100)
-            ]
-            
-            # Infer dimensions from pairs
-            sample_state = pairs[0].state
-            state_dim = len(sample_state)
-            action_dim = max(p.action for p in pairs) + 1
-            
-            # Create policy with inferred dimensions
-            policy = BehavioralCloningPolicy(state_dim=state_dim, action_dim=action_dim)
-            
-            # Test that it matches
-            assert state_dim == 50
-            assert action_dim == 3
-            assert policy.action_dim == 3
-            assert policy.state_dim == 50
-    
-    def test_action_mask_enforcement_during_sampling(self):
-        """Test that sampling respects action mask."""
-        action_dim = 20
-        batch_size = 5
-        num_samples = 1000
-        
-        # Create logits
-        logits = torch.ones(batch_size, action_dim) * 0.1
-        
-        # Create action mask where only first 5 actions are valid
-        action_mask = torch.zeros(action_dim, dtype=torch.bool)
-        action_mask[:5] = True
-        
-        # Apply mask and sample multiple times
-        masked_logits = logits.clone()
-        masked_logits[:, ~action_mask] = float('-inf')
-        probs = torch.softmax(masked_logits, dim=-1)
-        
-        # Sample multiple actions
-        sampled_actions = torch.multinomial(probs[0], num_samples, replacement=True)
-        
-        # All sampled actions should be in valid set
-        assert torch.all(sampled_actions < 5), "Sampled invalid actions despite masking"
-        assert torch.all(sampled_actions >= 0), "Negative action indices"
-    
-    def test_seed_extraction_from_state(self, mock_game_context):
-        """Test that seeds are correctly extracted from game states."""
-        mock_gc, mock_bc = mock_game_context
-        
-        with patch('stsrl.imitation.behavioral_cloning.StsEncodings.encode_battle') as mock_encode:
-            mock_encode.return_value = [1.0] * 50
-            
-            # Create state dict with seed
-            state_dict = create_mock_game_state_dict()
-            state_dict['seed'] = 12345
-            
-            pair = GameStateActionPair(state_dict, 0)
-            assert pair.seed == 12345
-            
-            # Test without seed
-            state_dict_no_seed = create_mock_game_state_dict()
-            pair_no_seed = GameStateActionPair(state_dict_no_seed, 0)
-            assert pair_no_seed.seed is None
-    
-    def test_split_dataset_seed_consistency(self, mock_game_context):
-        """Test that seed-based split produces consistent results."""
-        mock_gc, mock_bc = mock_game_context
-        
-        with patch('stsrl.imitation.behavioral_cloning.StsEncodings.encode_battle') as mock_encode:
-            mock_encode.side_effect = [
-                [float(i)] * 30 for i in range(100)
-            ]
-            
-            state_dict = create_mock_game_state_dict()
-            
-            # Create pairs with different seeds
-            pairs = []
-            for i in range(100):
-                state_with_seed = create_mock_game_state_dict()
-                state_with_seed['seed'] = i // 10  # 10 pairs per seed (0-9)
-                pair = GameStateActionPair(state_with_seed, i % 5)
-                pairs.append(pair)
-            
-            # Split by seed
-            train_pairs, val_pairs = GameLogLoader.split_dataset(
-                pairs, train_ratio=0.5, split_by_seed=True
-            )
-            
-            # Verify seed separation
-            train_seeds = set(p.seed for p in train_pairs)
-            val_seeds = set(p.seed for p in val_pairs)
-            
-            # Seeds should not overlap
-            assert len(train_seeds & val_seeds) == 0, "Train and val seeds overlap!"
-            assert len(train_seeds) + len(val_seeds) == 10, "Not all seeds accounted for"
-    
-    def test_action_dim_inference_from_data(self, mock_game_context):
-        """Test that action dimension is correctly inferred from data."""
-        mock_gc, mock_bc = mock_game_context
-        
-        with patch('stsrl.imitation.behavioral_cloning.StsEncodings.encode_battle') as mock_encode:
-            mock_encode.side_effect = [
-                [float(i)] * 50 for i in range(20)
-            ]
-            
-            state_dict = create_mock_game_state_dict()
-            
-            # Create pairs with various actions (0, 7, 14, 21, ..., 77)
-            pairs = []
-            max_action = 0
-            for i in range(20):
-                action = (i * 7) % 140  # Actions range 0-139
-                max_action = max(max_action, action)
-                pair = GameStateActionPair(state_dict, action)
-                pairs.append(pair)
-            
-            # Infer action_dim
-            inferred_action_dim = max(p.action for p in pairs) + 1
-            
-            # Should match the maximum action + 1
-            assert inferred_action_dim == max_action + 1
-            assert inferred_action_dim > 0
+        action_dim = dead_pairs[0].mask.shape[0]
+        net = BattlePolicyValueNetwork(num_actions=action_dim, hidden_size=16, num_trunk_layers=1)
+        trainer = BehavioralCloningTrainer(net, device="cpu")
+        loader = DataLoader(GameLogDataset(dead_pairs), batch_size=5)
+
+        metrics = trainer.evaluate(loader)
+        assert not np.isnan(metrics["policy_loss"])
+        assert not np.isnan(metrics["value_loss"])
