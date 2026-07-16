@@ -42,10 +42,10 @@ logging.basicConfig(level=logging.INFO)
 
 
 def generate_battle_trajectory(sim_seed: int, num_simulations: int,
-                                value_discount_gamma: float, max_steps: int = 500):
+                                value_discount_gamma: float, max_steps: int = 500, ascension: int = 0):
     """Play one battle to termination with the scrum teacher, returning
     `GameStateActionPair`s with per-state discounted return-to-go targets."""
-    env = StsBattleEnvironment()
+    env = StsBattleEnvironment(ascension=ascension)
     obs, info = env.reset(seed=sim_seed)
     if env.bc is None or env.bc.outcome != sts.BattleOutcome.UNDECIDED:
         return []
@@ -84,6 +84,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                              "this is tuned for throughput across many more distinct battles instead.")
     parser.add_argument("--value-discount-gamma", type=float, default=0.98)
     parser.add_argument("--max-steps", type=int, default=500)
+    parser.add_argument("--ascension", type=int, default=0,
+                        help="Ascension level for GameContext (deck/relic generation and monster "
+                             "difficulty scaling). Intended for building an ascension curriculum: "
+                             "generate one dataset per level via separate script invocations.")
     parser.add_argument("--seed", type=int, default=0, help="Seeds this script's own RNG for reproducibility")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--log-every", type=int, default=50)
@@ -105,7 +109,7 @@ def main():
         sim_seed = int(rng.integers(0, 2**31 - 1))
         try:
             pairs = generate_battle_trajectory(
-                sim_seed, args.num_simulations, args.value_discount_gamma, args.max_steps)
+                sim_seed, args.num_simulations, args.value_discount_gamma, args.max_steps, args.ascension)
             all_pairs.extend(pairs)
         except Exception as e:  # noqa: BLE001 - one bad seed shouldn't kill a multi-hour generation run
             logger.warning(f"Battle {i} (seed={sim_seed}) failed: {e}")

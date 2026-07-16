@@ -1,12 +1,53 @@
 """
-AlphaZero-style MCTS with Open-Loop Stochastic UCT, Progressive Widening, and Value Network
+AlphaZero-style MCTS with Decision/Chance Node Alternation, Progressive Widening, and Value Network
 
 This module implements an advanced Monte Carlo Tree Search algorithm for Slay the Spire battles,
 combining:
-- Open-loop stochastic UCT for handling stochastic environments
-- Progressive widening to limit tree growth
-- Neural network priors (policy and value) to guide search
+- Stochastic-MuZero-style decision/chance node alternation for RNG-consuming transitions
+  (card draws, shuffles, enemy intent rolls) — see the "Chance nodes" section below
+- Progressive widening to limit tree growth, on both decision AND chance branching
+- Neural network priors (policy and value) to guide search, at decision nodes only
 - Efficient tree management and backup
+
+## Chance nodes
+
+Regression note: for a while this file's search was purely open-loop over
+DECISION nodes only, with no chance-node handling at all — `Node.is_chance`
+existed on the class but was never set to `True` anywhere, and every
+simulation cloned `sim_state` from the shared `root_state` and called
+`action.execute(...)` directly. Empirically, this meant every simulation that
+replayed the same action from the same root state saw the *identical* "random"
+outcome (same drawn hand, same enemy intents) — the search could see through
+supposedly-random future events rather than averaging over them, because
+`sts.BattleContext`'s RNG state is a deterministic function of the state it
+was cloned from plus the actions executed on it.
+
+The fix (matching the sibling heuristic searcher, `battle_scrum.py`, which
+already did this correctly) is standard chance-node MCTS, in the vein of
+Stochastic MuZero's decision/afterstate/chance formalism — except here we have
+a real simulator (not a learned world model), so chance outcomes are sampled
+directly from the true C++ RNG rather than a learned codebook:
+
+1. **Detection.** When a decision node expands a new action, probe whether
+   executing it is stochastic: clone the state, fully execute the action on
+   the clone, and compare RNG counters (`is_same_rng_counters`) against the
+   original. If they differ, the action consumed randomness.
+2. **Deferred resolution.** A stochastic action is `submit()`-ted (queued,
+   not resolved) rather than `execute()`-ed, and its resulting child is a
+   *chance* node rather than a decision node.
+3. **Sampling.** Visiting a chance node calls `randomize_rng_counters(offset)`
+   (which also queues a fresh draw-pile shuffle) followed by `execute_actions()`
+   to resolve the deferred action against a freshly-randomized RNG state,
+   keyed by `offset` so the same sample can be deterministically replayed on
+   a later visit. Chance children are selected uniformly at random (not via
+   PUCT — they are i.i.d. draws from the true outcome distribution, not
+   strategic choices), with progressive widening (`chance_sampling_breadth`)
+   controlling how many distinct outcomes get sampled before reuse kicks in —
+   this is "double progressive widening" (Couëtoux et al. 2011), the standard
+   way to handle a chance branching factor too large to enumerate.
+4. **No network evaluation at chance nodes.** The network only evaluates
+   decision-node leaves; a chance node's value is just the ordinary backed-up
+   average over its sampled children, exactly like any other node.
 """
 
 import logging
@@ -39,6 +80,10 @@ class MCTSConfig:
     seed: int = 0
     batch_inference_size: int = 32  # For parallel batch inference
     min_visit_threshold: int = 1  # Minimum visits before expanding new actions
+    # Max distinct outcomes sampled per chance node before reuse kicks in
+    # (double progressive widening on the chance side; see module docstring).
+    # Matches battle_scrum.py's chance_sampling_breath default.
+    chance_sampling_breadth: int = 4
 
 
 @dataclass
@@ -198,6 +243,12 @@ class AlphaZeroMCTS:
         self.pending_nodes = []  # For batch evaluation
         self.game_context: Optional[sts.GameContext] = None
 
+        # getBattleObservationMaximums() is a fixed constant of the C++ build;
+        # profiling showed re-fetching and re-converting it from a Python list
+        # on every single leaf evaluation cost ~27% of total search time.
+        max_vals = StsEncodings.nniInstance.getBattleObservationMaximums()
+        self._obs_max_vals = np.array(max_vals, dtype=np.float32) if isinstance(max_vals, list) else max_vals
+
         logger.debug(f"Initialized AlphaZeroMCTS with config: {self.config}")
 
     def search(self, battle_context: sts.BattleContext, num_simulations: int = None,
@@ -270,78 +321,286 @@ class AlphaZeroMCTS:
         policy = self._get_policy_vector(self.root)
         return policy, self.root
     
-    def _run_simulation(self):
-        """Run a single MCTS simulation from root to leaf."""
-        # Clone root state for this simulation
+    # Standard AlphaZero leaf-parallelization trick: while a leaf is queued
+    # for batch network evaluation, temporarily charge its path a pessimistic
+    # placeholder value so concurrent simulations *within the same batch*
+    # don't all collapse onto the identical PUCT-best path. Corrected back out
+    # to the real value once the batch's network call returns.
+    VIRTUAL_LOSS = -1.0
+
+    def search_batched(self, battle_context: sts.BattleContext, num_simulations: int = None,
+                       game_context: Optional[sts.GameContext] = None, batch_size: int = 16) -> Tuple[np.ndarray, Node]:
+        """Same search as `search()`, but leaf network evaluations are batched
+        across up to `batch_size` concurrent simulations instead of one
+        unbatched forward pass per simulation.
+
+        Profiling `search()` showed ~87% of search time going to per-simulation
+        network calls (500 sims = 500 separate single-row forward passes,
+        dominated by PyTorch's per-`nn.Module` Python dispatch overhead, not
+        FLOPs) — batching amortizes that dispatch cost across the batch. Tree
+        semantics (PUCT, progressive widening, action-value keying) are
+        unchanged from `search()`; only how leaves get their network prior is
+        different (batched, with virtual loss to diversify the batch).
+        """
+        num_simulations = num_simulations or self.config.num_simulations
+
+        if game_context is None:
+            logger.warning(
+                "AlphaZeroMCTS.search_batched() called without game_context: relics will be "
+                "encoded as empty for every network evaluation in this search."
+            )
+        self.game_context = game_context
+
+        start_time = time.time()
+        self.statistics = MCTSStatistics()
+        self.min_max_stats = MinMaxStats()
+
+        self.root_state = sts.BattleContext(battle_context)
+        self.root = Node(is_chance=False)
+        self.root.depth = 0
+
+        if self._is_terminal(self.root_state):
+            return self._get_policy_vector(self.root), self.root
+
+        self._initialize_node(self.root, self.root_state)
+
+        sims_done = 0
+        while sims_done < num_simulations:
+            n = min(batch_size, num_simulations - sims_done)
+            batch_items = [self._select_leaf() for _ in range(n)]
+            self._process_leaf_batch(batch_items)
+            sims_done += n
+
+        search_time = time.time() - start_time
+        self.statistics.search_time = search_time
+        self.statistics.simulations_run = num_simulations
+        logger.debug(
+            f"Batched MCTS search completed: sims={num_simulations}, time={search_time:.2f}s, "
+            f"nodes_created={self.statistics.nodes_created}"
+        )
+
+        return self._get_policy_vector(self.root), self.root
+
+    def _select_leaf(self) -> Dict[str, Any]:
+        """Traverse root -> leaf via PUCT/progressive widening at decision
+        nodes and sampling/widening at chance nodes (see module docstring),
+        apply virtual loss along the traversed path, and return either a
+        resolved terminal/max-depth value or a pending network-evaluation
+        request for `_process_leaf_batch`."""
         sim_state = sts.BattleContext(self.root_state)
         sim_path = [self.root]
-        action_key_path = []  # action.value ints, parallel to sim_path[1:]
+        action_key_path: List[Any] = []
 
         node = self.root
         depth = 0
 
-        # Selection and expansion
         while not self._is_terminal(sim_state) and depth < self.config.max_depth:
             depth += 1
 
+            if node.is_chance:
+                child_node = self._select_chance_child(node, sim_state)
+                if child_node is None:
+                    break
+                sim_path.append(child_node)
+                action_key_path.append(child_node.parent_action)
+                node = child_node
+                continue
+
             if not node.is_expanded():
-                # Leaf node - initialize with network priors and evaluate
-                self._initialize_node(node, sim_state)
-                leaf_value = node.value_prior or 0.0
-                self.statistics.leaf_evaluations += 1
                 break
 
-            # Decision node: select via PUCT
             if self.config.use_progressive_widening and len(node.children) < self._get_max_children(node):
-                # Can expand - try to add a new action
                 action = self._sample_unexpanded_action(node, sim_state)
                 if action is not None:
-                    sim_state.execute(action)
-                    child_node = Node(is_chance=False)
-                    child_node.depth = node.depth + 1
-                    node.children[action.value] = child_node
-                    child_node.parent = node
-                    child_node.parent_action = action
+                    child_node = self._expand_decision_child(node, sim_state, action)
                     sim_path.append(child_node)
                     action_key_path.append(action.value)
                     self.statistics.nodes_created += 1
-
-                    # Initialize child node
-                    self._initialize_node(child_node, sim_state)
-                    leaf_value = child_node.value_prior or 0.0
-                    self.statistics.leaf_evaluations += 1
+                    node = child_node
+                    if node.is_chance:
+                        continue  # resolve a sampled outcome before this counts as a leaf
                     break
 
-            # Otherwise, select best child via PUCT
             action = self._select_action_puct(node, sim_state)
             if action is None:
                 break
 
-            sim_state.execute(action)
             next_node = node.children[action.value]
+            if next_node.is_chance:
+                # Defer resolution: the chance node's own sampling step below
+                # applies `randomize_rng_counters` then `execute_actions()`.
+                action.submit(sim_state)
+            else:
+                sim_state.execute(action)
             sim_path.append(next_node)
             action_key_path.append(action.value)
             node = next_node
-        
-        # Terminal node evaluation
+
+        self._apply_virtual_loss(sim_path, action_key_path)
+        self.statistics.max_tree_depth = max(self.statistics.max_tree_depth, depth)
+
         if self._is_terminal(sim_state):
-            leaf_value = self._evaluate_terminal_state(sim_state)
+            value = self._evaluate_terminal_state(sim_state)
             self.statistics.leaf_evaluations += 1
-            
             if sim_state.outcome == sts.BattleOutcome.PLAYER_VICTORY:
                 self.statistics.win_count += 1
             else:
                 self.statistics.loss_count += 1
+            return {"needs_eval": False, "sim_path": sim_path, "action_key_path": action_key_path, "value": value}
+
+        if not node.is_expanded():
+            obs = self._get_state_vector(sim_state)
+            legal_mask = np.asarray(sim_state.get_valid_actions_mask(), dtype=bool)
+            return {
+                "needs_eval": True, "sim_path": sim_path, "action_key_path": action_key_path,
+                "node": node, "obs": obs, "legal_mask": legal_mask,
+            }
+
+        # Max search depth reached at an already-expanded node: reuse its
+        # existing value prior rather than queuing a redundant re-evaluation.
+        value = node.value_prior if node.value_prior is not None else 0.0
+        self.statistics.leaf_evaluations += 1
+        return {"needs_eval": False, "sim_path": sim_path, "action_key_path": action_key_path, "value": value}
+
+    def _expand_decision_child(self, node: Node, sim_state: sts.BattleContext, action: Any) -> Node:
+        """Create and return the child reached by `action` from a decision
+        `node`, detecting whether the transition is stochastic and resolving
+        `sim_state` accordingly.
+
+        Detection: clone `sim_state`, fully execute `action` on the clone,
+        and compare RNG counters against the original — if they differ, the
+        action consumed randomness (card draw, shuffle, enemy intent roll,
+        etc.) and the resulting child must be a chance node, not resolved
+        here. The action is `submit()`-ted (queued) rather than `execute()`-d
+        so `_select_chance_child` can resolve it against a freshly-randomized
+        RNG state instead of replaying whatever the clone's RNG stream would
+        have deterministically produced.
+        """
+        probe = sts.BattleContext(sim_state)
+        action.execute(probe)
+        triggers_chance = not sim_state.is_same_rng_counters(probe)
+
+        if triggers_chance:
+            action.submit(sim_state)
+            child_node = Node(is_chance=True)
         else:
-            # Max depth reached
-            leaf_value = 0.0
-        
-        # Update max depth
-        self.statistics.max_tree_depth = max(self.statistics.max_tree_depth, depth)
-        
-        # Backup value through the path
-        self._backup(sim_path, action_key_path, leaf_value)
-    
+            sim_state.execute(action)
+            child_node = Node(is_chance=False)
+
+        child_node.depth = node.depth + 1
+        child_node.parent = node
+        child_node.parent_action = action
+        node.children[action.value] = child_node
+        return child_node
+
+    def _select_chance_child(self, node: Node, sim_state: sts.BattleContext) -> Optional[Node]:
+        """Resolve a visit to a chance node: sample a fresh outcome (up to
+        `chance_sampling_breadth` distinct samples — double progressive
+        widening on the chance side) or replay an existing sample.
+
+        Chance children are keyed by the integer RNG-counter offset used to
+        produce them (not by action — a chance node's edges are outcomes of
+        the single action deferred by its parent, not further choices), and
+        selected **uniformly at random**, not via PUCT: they are i.i.d. draws
+        from the true outcome distribution, and visiting existing samples
+        uniformly is what makes the empirical average converge to the true
+        expectation. `randomize_rng_counters(offset)` is a deterministic
+        function of `offset` and the pre-call RNG state, so replaying the
+        same `offset` against the same (deterministically-reproduced) prefix
+        state reproduces the same sampled outcome as when it was first drawn.
+        """
+        if len(node.children) < self.config.chance_sampling_breadth:
+            # `Random::setCounter` (Random.h) advances its RNG one step per
+            # unit of the target counter via a while-loop, not a jump-ahead —
+            # it is not a cheap seek. `miscRng`'s counter is inherited from
+            # the game-level RNG stream (BattleContext.cpp: `miscRng =
+            # gc.miscRng`) and is already large by mid-battle, so a large
+            # offset here forces millions of wasted RNG steps per call (this
+            # caused a ~1s-per-call blowup in testing). A small offset, as
+            # `battle_scrum.py` uses, keeps `setCounter` a cheap near-no-op;
+            # outcome diversity still comes from the unconditional
+            # `nextLong(1000)` calls immediately after in
+            # `randomizeRngCounters`, which mutate RNG state regardless of
+            # whether `setCounter` advanced anything.
+            offset = self.rand_gen.randint(1, 100)
+            sim_state.randomize_rng_counters(offset)
+            sim_state.execute_actions()
+            child_node = Node(is_chance=False)
+            child_node.depth = node.depth + 1
+            child_node.parent = node
+            child_node.parent_action = offset
+            node.children[offset] = child_node
+            self.statistics.nodes_created += 1
+            return child_node
+
+        offset = self.rand_gen.choice(list(node.children.keys()))
+        sim_state.randomize_rng_counters(offset)
+        sim_state.execute_actions()
+        return node.children[offset]
+
+    def _apply_virtual_loss(self, sim_path: List[Node], action_key_path: List[int]):
+        for i, node in enumerate(sim_path):
+            node.visit_count += 1
+            node.value_sum += self.VIRTUAL_LOSS
+            if i < len(action_key_path):
+                key = action_key_path[i]
+                node.action_visits[key] += 1
+                node.action_value_sum[key] += self.VIRTUAL_LOSS
+
+    def _correct_virtual_loss(self, sim_path: List[Node], action_key_path: List[int], real_value: float):
+        """Replace the placeholder `VIRTUAL_LOSS` charged by `_apply_virtual_loss`
+        with `real_value`, without re-touching visit counts (already correct
+        from the virtual-loss application)."""
+        correction = real_value - self.VIRTUAL_LOSS
+        for i, node in enumerate(sim_path):
+            node.value_sum += correction
+            if i < len(action_key_path):
+                key = action_key_path[i]
+                node.action_value_sum[key] += correction
+        self.min_max_stats.update(real_value)
+
+    def _process_leaf_batch(self, batch_items: List[Dict[str, Any]]):
+        """Run one network forward pass over every `needs_eval` item in the
+        batch, then correct every item's virtual loss back to its real value."""
+        pending = [item for item in batch_items if item["needs_eval"]]
+        if pending:
+            obs_batch = np.stack([item["obs"] for item in pending])
+            mask_batch = np.stack([item["legal_mask"] for item in pending])
+            device = self.value_network.device if hasattr(self.value_network, "device") else "cpu"
+            with torch.no_grad():
+                obs_tensor = torch.FloatTensor(obs_batch).to(device)
+                mask_tensor = torch.from_numpy(mask_batch).to(device)
+                logits, values = self.value_network(obs_tensor)
+                policies = masked_softmax(logits, mask_tensor).cpu().numpy()
+                values = values.cpu().numpy()
+
+            for item, policy, value in zip(pending, policies, values):
+                if policy.sum() <= 0:
+                    policy = item["legal_mask"].astype(np.float32) / (item["legal_mask"].sum() + 1e-8)
+                node = item["node"]
+                node.policy_prior = policy
+                node.value_prior = float(np.clip(value, -1.0, 1.0))
+                item["value"] = node.value_prior
+                self.statistics.leaf_evaluations += 1
+
+        for item in batch_items:
+            self._correct_virtual_loss(item["sim_path"], item["action_key_path"], item["value"])
+
+    def _run_simulation(self):
+        """Run a single MCTS simulation from root to leaf, backing up its value.
+
+        Implemented as `_select_leaf()` + `_process_leaf_batch([item])` (a
+        batch of one) so the chance-node-aware traversal logic lives in
+        exactly one place, shared with `search_batched`. Applying virtual
+        loss and immediately correcting it back to the real value — with no
+        other simulation interleaved in between, since `search()` runs
+        simulations strictly one at a time — nets out to an ordinary direct
+        backup; this is behaviorally identical to the old hand-inlined
+        version, just without duplicating ~70 lines of selection logic.
+        """
+        item = self._select_leaf()
+        self._process_leaf_batch([item])
+
     def _initialize_node(self, node: Node, state: sts.BattleContext):
         """Initialize node with network priors.
 
@@ -388,11 +647,7 @@ class AlphaZeroMCTS:
         # Convert to numpy array if it's a list
         if isinstance(obs, list):
             obs = np.array(obs, dtype=np.float32)
-        max_vals = StsEncodings.nniInstance.getBattleObservationMaximums()
-        # Convert max_vals to numpy array if it's a list
-        if isinstance(max_vals, list):
-            max_vals = np.array(max_vals, dtype=np.float32)
-        return obs / (max_vals + 1e-8)
+        return obs / (self._obs_max_vals + 1e-8)
     
     def _select_action_puct(self, node: Node, state: sts.BattleContext) -> Optional[Any]:
         """Select action using PUCT formula.
@@ -481,21 +736,6 @@ class AlphaZeroMCTS:
         else:
             return -1.0
     
-    def _backup(self, path: List[Node], action_key_path: List[int], value: float):
-        """Backup value through the path with proper action statistics."""
-        self.min_max_stats.update(value)
-
-        # Update nodes and edge statistics
-        # Include all nodes in the path (not just interior nodes)
-        for i in range(len(path)):
-            node = path[i]
-
-            node.increment_visit(value)
-
-            # Update action statistics for nodes that have incoming edges
-            if i < len(action_key_path):
-                node.update_action(action_key_path[i], value)
-
     def _get_policy_vector(self, node: Node) -> np.ndarray:
         """Get policy vector based on visit counts. `node.action_visits` is
         keyed by `action.value` (see `_select_action_puct`'s docstring); decode

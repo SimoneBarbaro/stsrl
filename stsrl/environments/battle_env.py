@@ -17,10 +17,11 @@ logger = logging.getLogger(__name__)
 
 
 class StsBattleEnvironment(gymnasium.Env):
-    def __init__(self):
+    def __init__(self, ascension: int = ASCENSION):
         super().__init__()
         self.gc = None
         self.bc = None
+        self.ascension = ascension
         self.observation_space = gym.spaces.Dict(
             {
                 "observations": gym.spaces.Box(np.zeros_like(StsEncodings.nniInstance.getBattleObservationMaximums()),
@@ -66,26 +67,40 @@ class StsBattleEnvironment(gymnasium.Env):
         elif options is None or "from_gc" not in options:
             if seed is None:
                 seed = random.randint(0, 10000)
-            self.gc = sts.GameContext(PLAYER_CLASS, seed, ASCENSION)
+            self.gc = sts.GameContext(PLAYER_CLASS, seed, self.ascension)
             # logger.debug("Game context Reset -> %s", str(self.gc))
             self.gc.skip_battles = True
-            which_battle = random.randint(0, 60)
+            # The walk-to-a-battle below previously drew from the *global*
+            # `random` module, which `seed` never touched — so `reset(seed=X)`
+            # only fixed the deck/relics (via GameContext) while the actual
+            # floor/encounter/starting-HP silently depended on whatever the
+            # ambient global RNG state happened to be, making "the same seed"
+            # reproduce a different battle on every call. A local RNG seeded
+            # by `seed` makes the whole battle (deck, floor, starting HP)
+            # deterministic given `seed`, as callers reasonably expect.
+            walk_rng = random.Random(seed)
+            which_battle = walk_rng.randint(0, 60)
             i = 0
             while True:
-                action = random.choice(self.gc.get_available_actions())
+                action = walk_rng.choice(self.gc.get_available_actions())
                 # logger.debug("Game context available actions-> %s",
                 #             ";".join([a.print_desc(self.gc) for a in self.gc.get_available_actions()]))
                 # logger.debug("Game context execute action-> %s", action.print_desc(self.gc))
                 self.gc.execute(action)
                 # logger.debug("Game context -> %s", str(self.gc))
                 if self.gc.outcome != sts.GameOutcome.UNDECIDED:
+                    # This seed's deterministic walk ended the game before
+                    # reaching a battle; retrying with the same seed would
+                    # deterministically hit the same dead end forever, so fall
+                    # back to an unseeded retry (matches the pre-existing
+                    # fallback below for the analogous post-init failure).
                     return self.reset()
                 if self.gc.cur_room == sts.Room.MONSTER or self.gc.cur_room == sts.Room.ELITE or self.gc.cur_room == sts.Room.BOSS:
                     i += 1
                     if i > which_battle:
                         self.gc.skip_battles = False
                 if self.gc.screen_state == sts.ScreenState.BATTLE:
-                    self.gc.cur_hp -= min(random.randint(0, self.gc.cur_hp), random.randint(0, self.gc.cur_hp))
+                    self.gc.cur_hp -= min(walk_rng.randint(0, self.gc.cur_hp), walk_rng.randint(0, self.gc.cur_hp))
                     break
 
         self.bc = sts.BattleContext()
@@ -161,7 +176,7 @@ class StsBattleEnvironment(gymnasium.Env):
         # Create new instance with deepcopied pybind objects
         bc = sts.BattleContext(self.bc) if self.bc is not None else None
         gc = sts.GameContext(self.gc) if self.gc is not None else None
-        new_self = StsBattleEnvironment()
+        new_self = StsBattleEnvironment(ascension=self.ascension)
         new_self.gc = gc
         new_self.bc = bc
         # Deepcopy all Python fields

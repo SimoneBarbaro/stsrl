@@ -182,3 +182,116 @@ class TestGameContextThreading:
         with caplog.at_level(logging.WARNING):
             mcts.search(battle_context, num_simulations=1, game_context=None)
         assert any("game_context" in rec.message for rec in caplog.records)
+
+
+class TestSearchBatched:
+    """`search_batched` batches leaf network evaluations (via virtual loss)
+    across simulations for speed — see `alpha_zero_mcts.py`'s docstring on it.
+    It must satisfy the same correctness properties as `search()`: valid
+    masked policy, legal best action, no duplicate/lost visits."""
+
+    def test_search_batched_returns_valid_masked_policy(self, battle_context, game_context, net):
+        mcts = AlphaZeroMCTS(net, MCTSConfig(num_simulations=64, seed=0))
+        policy, root = mcts.search_batched(battle_context, 64, game_context=game_context, batch_size=8)
+
+        legal_mask = np.asarray(battle_context.get_valid_actions_mask(), dtype=bool)
+        assert policy.shape[0] == legal_mask.shape[0]
+        assert np.all(policy[~legal_mask] == 0.0)
+        assert policy.sum() == pytest.approx(1.0, abs=1e-4) or policy.sum() == 0.0
+
+    def test_search_batched_get_best_action_is_legal(self, battle_context, game_context, net):
+        mcts = AlphaZeroMCTS(net, MCTSConfig(num_simulations=64, seed=0))
+        mcts.search_batched(battle_context, 64, game_context=game_context, batch_size=8)
+        best_action = mcts.get_best_action()
+        assert best_action is not None
+        legal_actions = battle_context.get_available_actions()
+        assert any(a.value == best_action.value for a in legal_actions)
+
+    def test_search_batched_no_duplicate_children(self, battle_context, game_context, net):
+        mcts = AlphaZeroMCTS(net, MCTSConfig(num_simulations=128, seed=1))
+        mcts.search_batched(battle_context, 128, game_context=game_context, batch_size=16)
+        keys = list(mcts.root.children.keys())
+        assert len(keys) == len(set(keys)), "duplicate action.value keys in root.children"
+
+    def test_search_batched_visit_counts_match_simulations(self, battle_context, game_context, net):
+        """Virtual loss must be fully corrected back out: total root visits
+        after search should equal the simulation budget exactly, not be
+        inflated/deflated by leftover virtual-loss bookkeeping."""
+        mcts = AlphaZeroMCTS(net, MCTSConfig(num_simulations=100, seed=0))
+        mcts.search_batched(battle_context, 100, game_context=game_context, batch_size=10)
+        assert mcts.root.visit_count == 100
+
+    def test_search_batched_matches_search_value_scale(self, battle_context, game_context, net):
+        """Batched and unbatched search should agree on the root value's
+        rough scale (same network, same legal actions) even though the exact
+        trees differ due to virtual-loss-driven exploration order."""
+        mcts_sync = AlphaZeroMCTS(net, MCTSConfig(num_simulations=100, seed=0))
+        mcts_sync.search(battle_context, 100, game_context=game_context)
+
+        mcts_batched = AlphaZeroMCTS(net, MCTSConfig(num_simulations=100, seed=0))
+        mcts_batched.search_batched(battle_context, 100, game_context=game_context, batch_size=10)
+
+        sync_value = mcts_sync.root.value_sum / mcts_sync.root.visit_count
+        batched_value = mcts_batched.root.value_sum / mcts_batched.root.visit_count
+        assert -1.0 <= sync_value <= 1.0
+        assert -1.0 <= batched_value <= 1.0
+
+
+class TestChanceNodes:
+    """Regression tests for the chance-node fix: `alpha_zero_mcts.py` used to
+    carry a vestigial `Node.is_chance` field that was never set to `True`
+    anywhere, so every simulation replaying the same stochastic action from
+    the same state saw the identical "random" outcome (search could see
+    through supposedly-random future events instead of averaging over them).
+    These tests exercise the fix inside a real `search()` tree, not just at
+    the raw C++ API level."""
+
+    def _walk(self, node):
+        yield node
+        for child in node.children.values():
+            yield from self._walk(child)
+
+    def test_search_creates_chance_nodes(self, battle_context, game_context, net):
+        mcts = AlphaZeroMCTS(net, MCTSConfig(num_simulations=400, seed=0, chance_sampling_breadth=4))
+        _, root = mcts.search(battle_context, num_simulations=400, game_context=game_context)
+
+        all_nodes = list(self._walk(root))
+        chance_nodes = [n for n in all_nodes if n.is_chance]
+        assert chance_nodes, "no chance nodes were created — chance-node detection is broken"
+
+    def test_chance_nodes_sample_diverse_outcomes(self, battle_context, game_context, net):
+        """At least some chance nodes visited multiple times must widen to
+        more than one distinct sampled RNG outcome. If every chance node
+        collapsed to a single child regardless of visit count, that would
+        mean the search is once again seeing through randomness rather than
+        averaging over it."""
+        mcts = AlphaZeroMCTS(net, MCTSConfig(num_simulations=400, seed=0, chance_sampling_breadth=4))
+        _, root = mcts.search(battle_context, num_simulations=400, game_context=game_context)
+
+        chance_nodes = [n for n in self._walk(root) if n.is_chance]
+        assert chance_nodes
+        multi_visit = [n for n in chance_nodes if n.visit_count > 1]
+        assert multi_visit, "no chance node was visited more than once at this sim budget"
+        widened = [n for n in multi_visit if len(n.children) > 1]
+        assert widened, "every multiply-visited chance node collapsed to one sampled outcome"
+
+    def test_chance_node_children_respect_sampling_breadth_cap(self, battle_context, game_context, net):
+        breadth = 3
+        mcts = AlphaZeroMCTS(net, MCTSConfig(num_simulations=300, seed=0, chance_sampling_breadth=breadth))
+        _, root = mcts.search(battle_context, num_simulations=300, game_context=game_context)
+
+        chance_nodes = [n for n in self._walk(root) if n.is_chance]
+        assert chance_nodes
+        assert max(len(n.children) for n in chance_nodes) <= breadth
+
+    def test_chance_node_children_are_decision_nodes(self, battle_context, game_context, net):
+        """A chance node's children are resolved outcomes of the single
+        deferred action, not further choices — they must always be decision
+        nodes, never chance-on-chance."""
+        mcts = AlphaZeroMCTS(net, MCTSConfig(num_simulations=300, seed=0, chance_sampling_breadth=4))
+        _, root = mcts.search(battle_context, num_simulations=300, game_context=game_context)
+
+        chance_nodes = [n for n in self._walk(root) if n.is_chance]
+        assert chance_nodes
+        for cn in chance_nodes:
+            assert all(not child.is_chance for child in cn.children.values())

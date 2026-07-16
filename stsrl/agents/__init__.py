@@ -2,12 +2,10 @@
 
 from stsrl.agents.alpha_zero_agent import (
     AlphaZeroMCTSAgent,
-    AlphaZeroGreedyAgent,
-    AlphaZeroBattleAgent,
+    AlphaZeroSamplingAgent,
 )
 
 __all__ = [
     'AlphaZeroMCTSAgent',
-    'AlphaZeroGreedyAgent',
-    'AlphaZeroBattleAgent',
+    'AlphaZeroSamplingAgent',
 ]
