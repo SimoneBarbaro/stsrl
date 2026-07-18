@@ -118,10 +118,14 @@ def group_trajectories(records: List[Record]) -> List[List[Record]]:
     return trajectories
 
 
-def battle_outcome_value(start_hp: Optional[float], final_hp: Optional[float]) -> float:
-    """Terminal battle value from raw start/final HP.
+def battle_outcome_value(start_hp: Optional[float], final_hp: Optional[float],
+                          potion_count: Optional[int] = None, potion_capacity: int = 3,
+                          gold: Optional[int] = None, gold_normalization: float = 300.0,
+                          potion_bonus_weight: float = 0.05, gold_bonus_weight: float = 0.02) -> float:
+    """Terminal battle value from raw start/final HP, plus optional small
+    bonuses for resources that persist beyond this battle.
 
-    Matches the canonical battle terminal reward in
+    The core term matches the canonical battle terminal reward in
     ``StsBattleEnvironment.compute_step_reward`` (battle_env.py): ``-1`` if the
     player died, otherwise HP preserved (``final_hp / starting_hp``). The
     max-HP bonus term there is zero within a single battle, so it is omitted.
@@ -129,6 +133,18 @@ def battle_outcome_value(start_hp: Optional[float], final_hp: Optional[float]) -
     Continuous HP-preserved is used (not binary win/loss) because the scrum
     teacher wins nearly every battle, making a binary target near-constant and
     useless; "how much HP did this battle cost" is the informative signal.
+
+    ``potion_count``/``gold`` (only known where a live `BattleContext` is
+    available, e.g. self-play/`generate_bc_data.py`, not the historic
+    recorded-log path) add a small additive bonus for ending the battle with
+    resources that carry forward into future battles — the pure HP-preserved
+    term is otherwise blind to a won fight that also hoarded potions/gold vs.
+    one that burned them, even though only the former helps later. Weights
+    are deliberately small (~0.05 / ~0.02 max) so they nudge, not dominate,
+    the HP-preserved signal; no bonus is applied on death (a loss stays
+    exactly -1 regardless of what was on hand). ``potion_capacity`` defaults
+    to the base game's 3 slots (not exposed by the C++ bindings, so this is
+    an approximation for characters/relics with more slots).
 
     Pulled out as a pure numeric helper (no ``Record``/JSON dependency) so
     both the recorded-log path (``trajectory_value``) and headless generators
@@ -139,17 +155,58 @@ def battle_outcome_value(start_hp: Optional[float], final_hp: Optional[float]) -
         return 0.0
     if final_hp is None or final_hp <= 0:
         return -1.0
-    return min(1.0, final_hp / start_hp)
+    value = min(1.0, final_hp / start_hp)
+    if potion_count is not None and potion_capacity > 0:
+        value += potion_bonus_weight * min(1.0, potion_count / potion_capacity)
+    if gold is not None and gold_normalization > 0:
+        value += gold_bonus_weight * min(1.0, gold / gold_normalization)
+    # The value head is tanh-bounded to [-1, 1] (BattlePolicyValueNetwork) —
+    # the bonuses above must never push a target outside that range.
+    return min(1.0, value)
 
 
 def discounted_return_to_go_values(start_hp: Optional[float], final_hp: Optional[float],
-                                    n: int, gamma: float = 0.98) -> List[float]:
+                                    n: int, gamma: float = 0.98, **outcome_kwargs) -> List[float]:
     """Per-state discounted return-to-go targets from raw start/final HP and
-    trajectory length, without requiring `Record`/JSON objects. See
-    `discounted_return_to_go`'s docstring for why per-state discounting (not a
-    single constant target) matters."""
-    z = battle_outcome_value(start_hp, final_hp)
+    trajectory length, without requiring `Record`/JSON objects. Discounts by
+    raw step index — prefer `discounted_return_to_go_values_by_turn` when
+    per-state turn numbers are available (see that function's docstring for
+    why step-index discounting is usually the wrong choice). Kept for callers
+    that genuinely only have a flat step count. ``outcome_kwargs`` are passed
+    through to `battle_outcome_value` (e.g. `potion_count`, `gold`)."""
+    z = battle_outcome_value(start_hp, final_hp, **outcome_kwargs)
     return [z * (gamma ** (n - 1 - i)) for i in range(n)]
+
+
+def discounted_return_to_go_values_by_turn(start_hp: Optional[float], final_hp: Optional[float],
+                                            turns: List[int], gamma: float = 0.98,
+                                            **outcome_kwargs) -> List[float]:
+    """Per-state discounted return-to-go targets, discounted by real in-battle
+    turn distance to the battle's end rather than by action-step index.
+
+    `discounted_return_to_go_values` discounts by position in the recorded
+    action sequence, i.e. by ``gamma ** (steps-to-go)``. Since every card play
+    is its own recorded step exactly like ending the turn is, that penalizes
+    playing more cards within a single turn purely for taking more actions —
+    even free, harmless, or clearly beneficial ones (e.g. a permanent
+    Strength buff) — because it adds extra discount decay for zero real cost.
+    This was confirmed live: the trained value network rated ending a turn
+    with energy and good cards still in hand as higher-value than playing
+    them, because the training target itself rewarded finishing the
+    trajectory in fewer *steps*, not fewer *turns*.
+
+    `turns[i]` is the in-battle turn number in effect when state i's decision
+    was made (`BattleContext.turn`). States sharing the same turn number get
+    the same discount factor — spending more of a turn's energy before ending
+    it no longer costs anything in the target. Only ending a turn (advancing
+    to the next turn number) decays the target, matching the actual in-game
+    cost structure.
+    """
+    z = battle_outcome_value(start_hp, final_hp, **outcome_kwargs)
+    if not turns:
+        return []
+    final_turn = turns[-1]
+    return [z * (gamma ** (final_turn - t)) for t in turns]
 
 
 def trajectory_value(trajectory: List[Record]) -> float:
@@ -159,16 +216,19 @@ def trajectory_value(trajectory: List[Record]) -> float:
 
 
 def discounted_return_to_go(trajectory: List[Record], gamma: float = 0.98) -> List[float]:
-    """Per-state value targets: the trajectory outcome discounted by distance
-    to the end of the battle, one value per record (same order as input).
+    """Per-state value targets: the trajectory outcome discounted by real
+    in-battle turn distance to the end of the battle (see
+    `discounted_return_to_go_values_by_turn`), one value per record (same
+    order as input).
 
     A single constant ``trajectory_value()`` assigned to every state gives a
     battle with N recorded states only **one** independent value label no
-    matter how many states it contains. Discounting by steps-to-go turns each
-    trajectory into N distinct targets that also encode temporal position:
-    ``target(t) = z * gamma^(T-t)``, so the terminal state's target is exactly
-    z and earlier states are pulled toward 0 in proportion to how far they are
-    from the outcome.
+    matter how many states it contains. Discounting by turns-to-go turns each
+    trajectory into distinct targets that also encode temporal position:
+    ``target(t) = z * gamma^(final_turn - turn(t))``, so the terminal state's
+    target is exactly z and earlier turns are pulled toward 0 in proportion to
+    how many turns remain — without penalizing multiple card plays within the
+    same turn, which cost nothing extra in the real game.
 
     Note: this alone is **not sufficient** to prevent value-head overfitting
     when the underlying trajectory pool is small (~100 seeds) — the network
@@ -178,5 +238,6 @@ def discounted_return_to_go(trajectory: List[Record], gamma: float = 0.98) -> Li
     generating more distinct trajectories (`generate_bc_data.py`) attacks the
     actual root cause.
     """
-    n = len(trajectory)
-    return discounted_return_to_go_values(trajectory[0].current_hp, trajectory[-1].current_hp, n, gamma)
+    turns = [r.turn for r in trajectory]
+    return discounted_return_to_go_values_by_turn(
+        trajectory[0].current_hp, trajectory[-1].current_hp, turns, gamma)

@@ -64,6 +64,7 @@ class AlphaZeroMCTSAgent(BaseAgent):
         self.mcts_config = MCTSConfig(num_simulations=num_simulations, c_puct=c_puct)
         self.mcts = AlphaZeroMCTS(network, self.mcts_config)
         self.root = None
+        self.engine_still_executing = False
 
         logger.info(
             f"Initialized AlphaZeroMCTSAgent: sims={num_simulations}, "
@@ -84,7 +85,40 @@ class AlphaZeroMCTSAgent(BaseAgent):
         (wasted) MCTS search against a transient, non-actionable state
         (energy=0, empty hand) and picked "end turn" as the only sane
         no-op over a hand with nothing in it — not a policy quality issue,
-        a missing precondition check."""
+        a missing precondition check.
+
+        A second, distinct instance of the same underlying problem: even
+        with play_available/end_available true, a captured raw json_state
+        showed `"current_action": "WaitAction"`, `"action_phase":
+        "EXECUTING_ACTIONS"`, `"hand": []`, and `"draw_pile"` holding the
+        full, un-drawn starting deck — i.e. CommunicationMod had already
+        marked end/play "available" while the engine was still mid-animation
+        (resolving the start-of-combat draw), not actually done handing
+        control back to the player. `current_action` (spirecomm's Game
+        already parses this from the same JSON key) is non-None exactly
+        when the engine is still executing something, so it's a second,
+        independent readiness signal `available_commands` alone misses.
+
+        A third instance, this time a regression introduced by the second
+        fix itself: `current_action` and `choice_available` are set
+        independently in spirecomm's Game.from_json (current_action from
+        json_state["current_action"], choice_available from
+        "choice_list" in json_state) — they are frequently BOTH true at
+        once, e.g. a discard/exhaust hand-select mid-turn reports
+        `current_action="DiscardAction"` (or similar) precisely because the
+        engine is paused waiting on that action's player choice, with
+        choice_list already populated. Treating any non-None current_action
+        as "still executing" swallowed these genuine, actionable sub-choice
+        screens into a no-op state poll instead of letting them fall
+        through to spirecomm's choice_available handling — so a card the
+        player was being asked to select from hand never got a response.
+        current_action only means "not a decision point yet" when there is
+        no pending choice for the player to make."""
+        choice_available = bool(getattr(self.game, "choice_available", False))
+        self.engine_still_executing = bool(getattr(self.game, "current_action", None)) and not choice_available
+        if self.engine_still_executing:
+            logger.debug(f"Engine still executing ({self.game.current_action}) — not a decision point yet.")
+            return False
         return bool(getattr(self.game, "play_available", False) or getattr(self.game, "end_available", False))
 
     def _process_combat_state(self):
@@ -102,6 +136,18 @@ class AlphaZeroMCTSAgent(BaseAgent):
             f"Begin combat decision: turn={current_bc.turn} energy={current_bc.player.energy} "
             f"hand={hand_desc} hp={current_bc.player.hp}/{current_bc.player.max_hp}"
         )
+        if hand_desc != "?" and hand_desc and all(cid == sts.CardId.INVALID for cid in hand_desc):
+            # This exact combination (mirrored hand entirely empty) has been
+            # reported as reproducible with a real, non-empty hand visible
+            # in the actual live game — meaning our mirrored bc doesn't
+            # match reality here. Log the raw JSON the mod sent for this
+            # callback so the actual cause (bad/partial payload from the
+            # mod, or a bug in GameManager.from_json's parsing) is visible
+            # on the next occurrence instead of guessed at.
+            logger.warning(
+                f"Mirrored hand is entirely empty (all CardId.INVALID) — raw json_state for this "
+                f"callback: {self.game.json_state}"
+            )
         if self.game.gc is None or not getattr(self.game.gc, "relics", None):
             logger.warning(
                 "game.gc has no relics — network will see a relic-blind encoding, mismatching "
@@ -152,10 +198,24 @@ class AlphaZeroMCTSAgent(BaseAgent):
                 logger.info(f"Chosen action: {action.print_desc(self.game.bc)}")
                 return GameManager.get_comm_action_from_sts_action(self.game, action)
 
-        # Not a play/end decision point (a discard/exhaust selection, a
-        # relic/potion confirmation, "wait" during enemy animation, or a
-        # genuinely out-of-combat screen) — let spirecomm's own screen
-        # handling pick the right command (choose/confirm/proceed/cancel/wait).
+        if in_battle and self.engine_still_executing:
+            # _is_battle_decision_point() gate found the engine still mid-
+            # animation (current_action non-None) — not a genuine decision
+            # point yet. Poll with a no-op "state" command rather than
+            # falling through to spirecomm's stock heuristic below, which
+            # acts purely on play_available/end_available (see spirecomm
+            # SimpleAgent.get_next_action_in_game) — the same flags our gate
+            # already distrusts, and was observed sending a bare
+            # EndTurnAction with zero MCTS involvement (no "Begin combat
+            # decision" ever logged) while genuinely mid-animation.
+            return Action()
+
+        # Either a genuine in-combat sub-choice (discard/exhaust selection,
+        # relic/potion confirmation — engine is ready, just not a play/end
+        # decision, so self.root stayed None) or a fully out-of-combat
+        # screen (map/shop/event/reward). Both need spirecomm's own
+        # choice_available/proceed_available/... handling, which
+        # AlphaZeroMCTS doesn't cover.
         if self.manual_out_of_combat and not in_battle:
             return Action()  # "state" command: poll only, no input — leaves this screen to you
         return super()._pick_next_action()

@@ -13,10 +13,14 @@ Concretely, each iteration:
    is a policy-improvement operator, and the network is trained to imitate its
    own improved self, not a teacher's raw output.
 2. **Value target.** Per-state discounted return-to-go from the game's real
-   outcome (`discounted_return_to_go_values`, reused from BC data generation
-   for consistency) rather than a single broadcast terminal `z` — this project
-   already established that per-trajectory constant targets starve the value
-   head of independent labels; the same reasoning applies here.
+   outcome (`discounted_return_to_go_values_by_turn`, reused from BC data
+   generation for consistency), discounted by real in-battle turn distance
+   rather than by action-step index — playing more cards within one turn must
+   not cost extra discount decay — rather than a single broadcast terminal
+   `z`; this project already established that per-trajectory constant targets
+   starve the value head of independent labels, and separately that
+   step-index discounting penalizes spending energy within a turn (see
+   `trajectories.discounted_return_to_go_values_by_turn`'s docstring).
 3. **Training.** Soft cross-entropy against the MCTS policy distribution
    (`masked_log_softmax`) plus value MSE, on a replay buffer of recent
    self-play data — the standard AlphaZero loss.
@@ -43,7 +47,7 @@ from torch.utils.tensorboard import SummaryWriter
 import stsrl.slaythespire as sts
 from stsrl.environments.battle_env import StsBattleEnvironment, load_prerecorded_battle
 from stsrl.imitation.evaluation import evaluate_policy, make_mcts_policy, make_network_policy, make_scrum_policy
-from stsrl.imitation.trajectories import discounted_return_to_go_values
+from stsrl.imitation.trajectories import discounted_return_to_go_values_by_turn
 from stsrl.imitation.training import load_checkpoint, load_trained_network
 from stsrl.mcts.alpha_zero_mcts import AlphaZeroMCTS, MCTSConfig
 from stsrl.models.battle_policy_value_network import BattlePolicyValueNetwork, masked_log_softmax
@@ -141,6 +145,7 @@ def play_self_play_game(mcts: AlphaZeroMCTS, sim_seed: int, config: SelfPlayConf
     pending_obs: List[np.ndarray] = []
     pending_masks: List[np.ndarray] = []
     pending_policies: List[np.ndarray] = []
+    pending_turns: List[int] = []
     steps = 0
 
     while env.bc.outcome == sts.BattleOutcome.UNDECIDED and steps < config.max_steps:
@@ -160,6 +165,7 @@ def play_self_play_game(mcts: AlphaZeroMCTS, sim_seed: int, config: SelfPlayConf
         pending_obs.append(obs["observations"].copy())
         pending_masks.append(obs["action_mask"].copy())
         pending_policies.append(policy.copy())
+        pending_turns.append(env.bc.turn)
 
         obs, reward, terminated, truncated, info = env.step(action)
         steps += 1
@@ -167,7 +173,11 @@ def play_self_play_game(mcts: AlphaZeroMCTS, sim_seed: int, config: SelfPlayConf
             break
 
     final_hp = env.bc.player.hp if env.bc is not None else None
-    value_targets = discounted_return_to_go_values(start_hp, final_hp, len(pending_obs), gamma=config.value_discount_gamma)
+    final_potions = len(env.bc.potions) if env.bc is not None else None
+    final_gold = env.bc.player.gold if env.bc is not None else None
+    value_targets = discounted_return_to_go_values_by_turn(
+        start_hp, final_hp, pending_turns, gamma=config.value_discount_gamma,
+        potion_count=final_potions, gold=final_gold)
 
     return [
         SelfPlayStep(state=s, mask=m, mcts_policy=p, value_target=v, seed=sim_seed)
