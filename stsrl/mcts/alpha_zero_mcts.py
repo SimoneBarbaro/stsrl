@@ -84,6 +84,31 @@ class MCTSConfig:
     # (double progressive widening on the chance side; see module docstring).
     # Matches battle_scrum.py's chance_sampling_breath default.
     chance_sampling_breadth: int = 4
+    # Deploy-time HP-aware leaf-value blend (0.0 = off, original behavior). In
+    # deep battles most MCTS leaves hit the depth cutoff and are valued by the
+    # net's value head, which (per this project's stratified analysis) reaches
+    # win-parity with the C++ base but undervalues HP-preserving lines — so the
+    # net wins as often but takes ~0.12 more damage. When >0, each non-terminal
+    # leaf value becomes (1-w)*net_value + w*hp_leaf_value(state).
+    #
+    # Two static-heuristic variants of hp_leaf_value were tried and both made
+    # things WORSE at every weight on a full-sample (n=124) boss eval: a
+    # hand-crafted HP+block+enemy-hp blend, and cpp's own evaluateEndState
+    # (exposed via sts.BattleAgent.evaluate_end_state). The latter's failure is
+    # diagnostic: its non-terminal branch has NO player-HP term at all (only
+    # enemy-hp-ratio/alive-count/energy/turn) — cpp preserves HP not because its
+    # state evaluator is HP-aware mid-battle, but because its own search plays
+    # rollouts to real terminal victories, where the curHp-dominated *victory*
+    # branch fires for real. A static snapshot at a depth-cutoff leaf can't
+    # substitute for that. So hp_leaf_value now (when leaf_rollout_sims > 0)
+    # resolves the leaf via a short cpp BattleAgent rollout toward a real (or
+    # closer-to-real) terminal state before scoring it, instead of scoring the
+    # raw cutoff state directly. No retraining required either way: this only
+    # changes how the existing net's search evaluates leaves.
+    hp_leaf_weight: float = 0.0
+    # Simulation budget for the leaf-resolving cpp rollout described above
+    # (0 = score the raw leaf state directly, the now-known-bad static mode).
+    leaf_rollout_sims: int = 0
 
 
 @dataclass
@@ -454,6 +479,9 @@ class AlphaZeroMCTS:
             return {
                 "needs_eval": True, "sim_path": sim_path, "action_key_path": action_key_path,
                 "node": node, "obs": obs, "legal_mask": legal_mask,
+                # Kept only when the HP-aware leaf blend is active, so the net
+                # value can be combined with a heuristic on this exact state.
+                "sim_state": sim_state if self.config.hp_leaf_weight > 0 else None,
             }
 
         # Max search depth reached at an already-expanded node: reuse its
@@ -574,12 +602,23 @@ class AlphaZeroMCTS:
                 policies = masked_softmax(logits, mask_tensor).cpu().numpy()
                 values = values.cpu().numpy()
 
+            w = self.config.hp_leaf_weight
             for item, policy, value in zip(pending, policies, values):
                 if policy.sum() <= 0:
                     policy = item["legal_mask"].astype(np.float32) / (item["legal_mask"].sum() + 1e-8)
                 node = item["node"]
                 node.policy_prior = policy
-                node.value_prior = float(np.clip(value, -1.0, 1.0))
+                net_value = float(np.clip(value, -1.0, 1.0))
+                if w > 0 and item.get("sim_state") is not None:
+                    # Blend the net value with the HP-aware leaf heuristic so
+                    # search is steered toward HP-preserving winning lines. Both
+                    # the backup value and the stored prior (reused at max-depth
+                    # revisits) use the blended value for a consistent search.
+                    blended = float(np.clip((1.0 - w) * net_value
+                                            + w * self._hp_leaf_value(item["sim_state"]), -1.0, 1.0))
+                    node.value_prior = blended
+                else:
+                    node.value_prior = net_value
                 item["value"] = node.value_prior
                 self.statistics.leaf_evaluations += 1
 
@@ -735,6 +774,42 @@ class AlphaZeroMCTS:
             return float(min(1.0, hp_ratio))
         else:
             return -1.0
+
+    def _hp_leaf_value(self, state: sts.BattleContext) -> float:
+        """HP-aware heuristic value for a NON-terminal leaf, in [-1, 1].
+
+        Scoring the raw depth-cutoff state directly (with either a hand-crafted
+        HP proxy or cpp's own `evaluate_end_state`) was tried and made things
+        worse at every weight — see `MCTSConfig.hp_leaf_weight` docstring for
+        why: cpp's non-terminal scoring branch has no player-HP term, so a
+        static snapshot can't carry the HP signal cpp's search actually
+        produces via terminal victories.
+
+        So instead: when `leaf_rollout_sims > 0`, resolve the leaf toward a
+        real (or closer-to-real) terminal state first, via a short cpp
+        BattleAgent rollout, THEN score it. If that rollout reaches an actual
+        terminal state, use the same terminal convention as everywhere else in
+        this file (`_evaluate_terminal_state`) so the value is on the exact
+        same scale as the rest of the search. Otherwise fall back to scoring
+        the (now further-advanced, still imperfect) state via cpp's heuristic.
+        """
+        rollout_sims = self.config.leaf_rollout_sims
+        if rollout_sims <= 0:
+            score = sts.BattleAgent.evaluate_end_state(state)
+            return float(np.tanh(score / 10.0))
+
+        rollout_state = state.copy()
+        searcher = sts.BattleAgent(rollout_state)
+        searcher.search(rollout_sims)
+        for action in searcher.best_action_sequence:
+            if self._is_terminal(rollout_state):
+                break
+            action.execute(rollout_state)
+
+        if self._is_terminal(rollout_state):
+            return self._evaluate_terminal_state(rollout_state)
+        score = sts.BattleAgent.evaluate_end_state(rollout_state)
+        return float(np.tanh(score / 10.0))
     
     def _get_policy_vector(self, node: Node) -> np.ndarray:
         """Get policy vector based on visit counts. `node.action_visits` is

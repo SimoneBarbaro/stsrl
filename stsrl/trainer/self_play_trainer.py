@@ -45,8 +45,12 @@ import torch.nn.functional as F
 from torch.utils.tensorboard import SummaryWriter
 
 import stsrl.slaythespire as sts
-from stsrl.environments.battle_env import StsBattleEnvironment, load_prerecorded_battle
-from stsrl.imitation.evaluation import evaluate_policy, make_mcts_policy, make_network_policy, make_scrum_policy
+from stsrl.game_encoding import StsEncodings
+from stsrl.environments.battle_env import (
+    StsBattleEnvironment, StsBattleFromSavesEnvironment, load_prerecorded_battle)
+from stsrl.imitation.evaluation import (
+    evaluate_policy, evaluate_policy_stratified, make_mcts_policy, make_network_policy,
+    make_scrum_policy)
 from stsrl.imitation.trajectories import discounted_return_to_go_values_by_turn
 from stsrl.imitation.training import load_checkpoint, load_trained_network
 from stsrl.mcts.alpha_zero_mcts import AlphaZeroMCTS, MCTSConfig
@@ -84,6 +88,28 @@ class SelfPlayConfig:
     temperature_final: float = 0.1
     max_steps: int = 500
     value_discount_gamma: float = 0.98
+    # Dense HP-preservation shaping weight (see play_self_play_game). 0.0 = off
+    # (terminal-HP value only, the original behavior). >0 subtracts a penalty
+    # proportional to post-state damage taken, on winning trajectories, to
+    # teach HP-efficient play and close the structural HP gap vs the C++ base.
+    hp_penalty_weight: float = 0.0
+    # Teacher-distillation mode: collect data by having the C++ base searcher
+    # (sts.BattleAgent) pick actions (one-hot policy targets) instead of the
+    # net's own MCTS — distills cpp's HP-efficient play into the net. See
+    # play_self_play_game. `teacher_sims` is cpp's per-move search budget.
+    use_teacher_policy: bool = False
+    teacher_sims: int = 200
+    # Leaf-rollout-resolved MCTS for self-play COLLECTION (not just eval): see
+    # MCTSConfig.hp_leaf_weight/leaf_rollout_sims in alpha_zero_mcts.py. A
+    # static leaf heuristic made things worse (cpp's own non-terminal state
+    # scoring has no player-HP term); resolving leaves toward a real terminal
+    # via a short cpp rollout before scoring them is what actually closed the
+    # HP gap and beat cpp on boss win-rate+HP at deploy time. This wires the
+    # SAME rollout-augmented search into collection, so self-play targets (and
+    # eventually the net's own value head) can internalize that signal instead
+    # of needing the expensive rollout at every future inference.
+    hp_leaf_weight: float = 0.0
+    leaf_rollout_sims: int = 0
     # search_batched batches leaf network evaluations across simulations
     # (virtual loss) for a real speed win at self-play scale (see
     # alpha_zero_mcts.py's docstring); verified to preserve search quality
@@ -130,14 +156,31 @@ class SelfPlayConfig:
         return dataclasses.asdict(self)
 
 
-def play_self_play_game(mcts: AlphaZeroMCTS, sim_seed: int, config: SelfPlayConfig) -> List[SelfPlayStep]:
+def play_self_play_game(mcts: AlphaZeroMCTS, sim_seed: int, config: SelfPlayConfig,
+                        start_battles: Optional[List[str]] = None) -> List[SelfPlayStep]:
     """Play one battle with the current network+MCTS against itself.
 
     Returns per-state `(state, mask, mcts_policy, value_target, seed)` steps,
     the AlphaZero training triples for this game.
+
+    `start_battles`: if given, the battle *start state* is drawn from this pool
+    of recorded battle JSON strings (via `StsBattleFromSavesEnvironment`) rather
+    than from `StsBattleEnvironment`'s uniform-random walk. This is how we steer
+    the training distribution toward mid/late-game and boss/elite encounters —
+    the tiers the network is measurably weakest on (see stratified eval). Each
+    game re-randomizes the battle's RNG counters by `sim_seed` so repeated draws
+    of the same recorded start still explore different draws/outcomes (the
+    `StsBattleEnvironment` path already does this via its seeded reset).
     """
-    env = StsBattleEnvironment()
-    obs, info = env.reset(seed=sim_seed)
+    if start_battles:
+        env = StsBattleFromSavesEnvironment(battles=start_battles)
+        obs, info = env.reset(seed=sim_seed)
+        if env.bc is not None and env.bc.outcome == sts.BattleOutcome.UNDECIDED:
+            env.bc.randomize_rng_counters(sim_seed)
+            obs = env._get_obs()
+    else:
+        env = StsBattleEnvironment()
+        obs, info = env.reset(seed=sim_seed)
     if env.bc is None or env.bc.outcome != sts.BattleOutcome.UNDECIDED:
         return []
 
@@ -146,26 +189,43 @@ def play_self_play_game(mcts: AlphaZeroMCTS, sim_seed: int, config: SelfPlayConf
     pending_masks: List[np.ndarray] = []
     pending_policies: List[np.ndarray] = []
     pending_turns: List[int] = []
+    pending_hp: List[float] = []
     steps = 0
 
+    action_space_size = StsEncodings.encodingInstance.battle_action_space_size
     while env.bc.outcome == sts.BattleOutcome.UNDECIDED and steps < config.max_steps:
-        if config.use_batched_search:
-            policy, root = mcts.search_batched(env.bc, config.num_simulations, game_context=env.gc,
-                                               batch_size=config.mcts_batch_size)
+        if config.use_teacher_policy:
+            # Distillation mode: the C++ base searcher (the HP-efficient
+            # exemplar) picks the action, and its choice becomes a one-hot
+            # policy target. The net reaches win-parity with cpp via self-play
+            # but trails it ~0.12 on HP *everywhere* (even 100%-win normals) —
+            # because self-play imitates its own sub-optimal blocking. Learning
+            # cpp's actual actions transfers its HP-efficient play; net+MCTS at
+            # deploy can then match cpp's HP and exceed on win via search.
+            searcher = sts.BattleAgent(env.bc)
+            searcher.search(config.teacher_sims)
+            action = searcher.best_action_sequence[0]
+            policy = np.zeros(action_space_size, dtype=np.float32)
+            policy[StsEncodings.encode_battle_action(action)] = 1.0
         else:
-            policy, root = mcts.search(env.bc, config.num_simulations, game_context=env.gc)
-        move_temperature = config.temperature if steps < config.temperature_decay_moves else config.temperature_final
-        action = root.get_action_with_temperature(move_temperature)
-        if action is None:
-            legal_actions = env.bc.get_available_actions()
-            if not legal_actions:
-                break
-            action = legal_actions[0]
+            if config.use_batched_search:
+                policy, root = mcts.search_batched(env.bc, config.num_simulations, game_context=env.gc,
+                                                   batch_size=config.mcts_batch_size)
+            else:
+                policy, root = mcts.search(env.bc, config.num_simulations, game_context=env.gc)
+            move_temperature = config.temperature if steps < config.temperature_decay_moves else config.temperature_final
+            action = root.get_action_with_temperature(move_temperature)
+            if action is None:
+                legal_actions = env.bc.get_available_actions()
+                if not legal_actions:
+                    break
+                action = legal_actions[0]
 
         pending_obs.append(obs["observations"].copy())
         pending_masks.append(obs["action_mask"].copy())
         pending_policies.append(policy.copy())
         pending_turns.append(env.bc.turn)
+        pending_hp.append(float(env.bc.player.hp))
 
         obs, reward, terminated, truncated, info = env.step(action)
         steps += 1
@@ -178,6 +238,21 @@ def play_self_play_game(mcts: AlphaZeroMCTS, sim_seed: int, config: SelfPlayConf
     value_targets = discounted_return_to_go_values_by_turn(
         start_hp, final_hp, pending_turns, gamma=config.value_discount_gamma,
         potion_count=final_potions, gold=final_gold)
+
+    # Dense HP-preservation shaping (opt-in): the terminal value only credits
+    # final HP, giving no signal about *where* avoidable damage was taken. The
+    # rigorous multi-seed scorecard showed the net reaches win-rate PARITY with
+    # the C++ base but trails it by ~0.12 on HP — it wins as often but bleeds
+    # more, because it can't tell which lines were HP-efficient. This penalizes
+    # each pre-terminal (winning) state by the damage taken between it and the
+    # battle's end (normalized by start HP), pushing search toward lines that
+    # win *and* take less damage. Only applied on wins (a loss stays at its -1
+    # floor); clamped to the value head's [-1, 1] range.
+    if config.hp_penalty_weight > 0 and final_hp is not None and final_hp > 0 and start_hp > 0:
+        value_targets = [
+            max(-1.0, v - config.hp_penalty_weight * max(0.0, (hp_i - final_hp) / start_hp))
+            for v, hp_i in zip(value_targets, pending_hp)
+        ]
 
     return [
         SelfPlayStep(state=s, mask=m, mcts_policy=p, value_target=v, seed=sim_seed)
@@ -308,6 +383,8 @@ def run_self_play_training(
     resume_from: Optional[Path] = None,
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
     run_name: str = "self_play",
+    start_battles: Optional[List[str]] = None,
+    eval_tagged_battles: Optional[List] = None,
 ) -> Dict:
     """Run `num_iterations` of self-play -> train, AlphaZero-style.
 
@@ -315,6 +392,15 @@ def run_self_play_training(
     `load_trained_network` — weights only, fresh optimizer) or `resume_from`
     (a self-play checkpoint from this loop, with optimizer state) should
     normally be given.
+
+    `start_battles`: optional pool of recorded battle JSON strings to draw
+    self-play *start states* from (see `play_self_play_game`), steering the
+    training distribution toward specific encounter tiers (e.g. boss/elite)
+    rather than the default random-walk. `eval_tagged_battles`: optional list of
+    `(battle_json, tag)` pairs (from `classify_battle`) — when given, the
+    periodic evaluation is run **stratified by tier** (greedy + MCTS vs the C++
+    teacher, per normal/elite/boss) instead of the flat first-N aggregate, so
+    progress against bosses is visible during training.
     """
     experiment_path = Path(experiment_path)
     experiment_path.mkdir(parents=True, exist_ok=True)
@@ -342,7 +428,7 @@ def run_self_play_training(
     elif warm_start_checkpoint is not None:
         net = load_trained_network(warm_start_checkpoint, device=device)
         bc_ckpt = load_checkpoint(warm_start_checkpoint, device)
-        net_config_dict = bc_ckpt["config"]
+        net_config_dict = bc_ckpt.get("config") or bc_ckpt["net_config"]
         num_actions = bc_ckpt["num_actions"]
         optimizer = torch.optim.Adam(net.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay)
         logger.info(f"Warm-started self-play network from BC checkpoint {warm_start_checkpoint}")
@@ -353,6 +439,7 @@ def run_self_play_training(
         num_simulations=config.num_simulations, c_puct=config.c_puct,
         k_pw=config.k_pw, alpha_pw=config.alpha_pw, temperature=config.temperature,
         seed=config.seed,
+        hp_leaf_weight=config.hp_leaf_weight, leaf_rollout_sims=config.leaf_rollout_sims,
     )
     buffer_path = experiment_path / f"replay_buffer_{run_name}.pt"
     replay_buffer = SelfPlayReplayBuffer(config.replay_buffer_size)
@@ -368,22 +455,33 @@ def run_self_play_training(
 
     last_path = experiment_path / f"checkpoint_last_{run_name}.pt"
 
+    stratified_eval = eval_tagged_battles is not None
     eval_battles = None
     teacher_metrics = None
+    teacher_strat = None
     if config.eval_interval > 0:
-        eval_battles = load_prerecorded_battle(num_battles=None)[:config.eval_num_battles]
-        # The teacher doesn't depend on the network, so it's evaluated once
-        # (not re-run every eval_interval) and logged as a flat reference
-        # line alongside the evolving self-play curves.
-        teacher_metrics = evaluate_policy(
-            make_scrum_policy(num_simulations=config.eval_teacher_sims),
-            eval_battles, label="eval/teacher",
-        )
-        logger.info(
-            f"[{run_name}] teacher ceiling (n={config.eval_num_battles}): "
-            f"win_rate={teacher_metrics.get('win_rate', float('nan')):.3f} "
-            f"hp_preserved={teacher_metrics.get('mean_hp_preserved', float('nan')):.3f}"
-        )
+        # The teacher (C++ base policy) doesn't depend on the network, so it's
+        # evaluated once and logged as a flat reference alongside the evolving
+        # self-play curves.
+        if stratified_eval:
+            teacher_strat = evaluate_policy_stratified(
+                make_scrum_policy(num_simulations=config.eval_teacher_sims),
+                eval_tagged_battles, group_key="tier", label="eval/teacher")
+            logger.info(
+                f"[{run_name}] teacher ceiling (stratified): " +
+                "  ".join(f"{t}={m['win_rate']:.2f}/{m['mean_hp_preserved']:.2f}"
+                          for t, m in sorted(teacher_strat.items()) if m))
+        else:
+            eval_battles = load_prerecorded_battle(num_battles=None)[:config.eval_num_battles]
+            teacher_metrics = evaluate_policy(
+                make_scrum_policy(num_simulations=config.eval_teacher_sims),
+                eval_battles, label="eval/teacher",
+            )
+            logger.info(
+                f"[{run_name}] teacher ceiling (n={config.eval_num_battles}): "
+                f"win_rate={teacher_metrics.get('win_rate', float('nan')):.3f} "
+                f"hp_preserved={teacher_metrics.get('mean_hp_preserved', float('nan')):.3f}"
+            )
 
     summary = {}
     for iteration in range(start_iteration, num_iterations):
@@ -393,7 +491,7 @@ def run_self_play_training(
         game_outcomes = []
         for _ in range(config.games_per_iteration):
             sim_seed = int(seed_rng.integers(0, 2**31 - 1))
-            game_steps = play_self_play_game(mcts, sim_seed, config)
+            game_steps = play_self_play_game(mcts, sim_seed, config, start_battles=start_battles)
             if game_steps:
                 iter_steps.extend(game_steps)
                 game_outcomes.append(game_steps[-1].value_target)
@@ -438,25 +536,58 @@ def run_self_play_training(
             save_replay_buffer(buffer_path, replay_buffer.state_dict())
 
         if config.eval_interval > 0 and (iteration % config.eval_interval == 0 or is_last_iteration):
-            greedy_metrics = evaluate_policy(
-                make_network_policy(net, deterministic=True), eval_battles, label=f"eval/greedy@{iteration}")
-            mcts_metrics = evaluate_policy(
-                make_mcts_policy(net, MCTSConfig(num_simulations=config.eval_mcts_sims)),
-                eval_battles, label=f"eval/mcts@{iteration}")
+            if stratified_eval:
+                greedy_strat = evaluate_policy_stratified(
+                    make_network_policy(net, deterministic=True), eval_tagged_battles,
+                    group_key="tier", label=f"eval/greedy@{iteration}")
+                mcts_strat = evaluate_policy_stratified(
+                    make_mcts_policy(net, MCTSConfig(num_simulations=config.eval_mcts_sims)),
+                    eval_tagged_battles, group_key="tier", label=f"eval/mcts@{iteration}")
 
-            for name, m in [("greedy", greedy_metrics), ("mcts", mcts_metrics), ("teacher", teacher_metrics)]:
-                if m:
-                    tb_writer.add_scalar(f"eval/{name}_win_rate", m["win_rate"], iteration)
-                    tb_writer.add_scalar(f"eval/{name}_hp_preserved", m["mean_hp_preserved"], iteration)
-            logger.info(
-                f"[{run_name}] eval @ iteration {iteration} (n={config.eval_num_battles}): "
-                f"greedy win_rate={greedy_metrics.get('win_rate', float('nan')):.3f} "
-                f"hp={greedy_metrics.get('mean_hp_preserved', float('nan')):.3f} | "
-                f"mcts win_rate={mcts_metrics.get('win_rate', float('nan')):.3f} "
-                f"hp={mcts_metrics.get('mean_hp_preserved', float('nan')):.3f} | "
-                f"teacher win_rate={teacher_metrics.get('win_rate', float('nan')):.3f} "
-                f"hp={teacher_metrics.get('mean_hp_preserved', float('nan')):.3f}"
-            )
+                # Log per-tier scalars so boss/elite progress is a curve, not a
+                # number lost inside the aggregate. Teacher lines are flat refs.
+                for policy_name, strat in [("greedy", greedy_strat), ("mcts", mcts_strat),
+                                           ("teacher", teacher_strat)]:
+                    if not strat:
+                        continue
+                    for tier, m in strat.items():
+                        if m:
+                            tb_writer.add_scalar(f"eval_{tier}/{policy_name}_win_rate", m["win_rate"], iteration)
+                            tb_writer.add_scalar(f"eval_{tier}/{policy_name}_hp_preserved", m["mean_hp_preserved"], iteration)
+                logger.info(
+                    f"[{run_name}] stratified eval @ iter {iteration} (win/hp): " +
+                    " | ".join(
+                        f"{tier}: g={greedy_strat.get(tier, {}).get('win_rate', float('nan')):.2f}/"
+                        f"{greedy_strat.get(tier, {}).get('mean_hp_preserved', float('nan')):.2f} "
+                        f"m={mcts_strat.get(tier, {}).get('win_rate', float('nan')):.2f}/"
+                        f"{mcts_strat.get(tier, {}).get('mean_hp_preserved', float('nan')):.2f} "
+                        f"t={teacher_strat.get(tier, {}).get('win_rate', float('nan')):.2f}/"
+                        f"{teacher_strat.get(tier, {}).get('mean_hp_preserved', float('nan')):.2f}"
+                        for tier in ("normal", "elite", "boss", "all")))
+                eval_payload = {"iteration": iteration, "stratified": True,
+                                "greedy": greedy_strat, "mcts": mcts_strat, "teacher": teacher_strat}
+            else:
+                greedy_metrics = evaluate_policy(
+                    make_network_policy(net, deterministic=True), eval_battles, label=f"eval/greedy@{iteration}")
+                mcts_metrics = evaluate_policy(
+                    make_mcts_policy(net, MCTSConfig(num_simulations=config.eval_mcts_sims)),
+                    eval_battles, label=f"eval/mcts@{iteration}")
+
+                for name, m in [("greedy", greedy_metrics), ("mcts", mcts_metrics), ("teacher", teacher_metrics)]:
+                    if m:
+                        tb_writer.add_scalar(f"eval/{name}_win_rate", m["win_rate"], iteration)
+                        tb_writer.add_scalar(f"eval/{name}_hp_preserved", m["mean_hp_preserved"], iteration)
+                logger.info(
+                    f"[{run_name}] eval @ iteration {iteration} (n={config.eval_num_battles}): "
+                    f"greedy win_rate={greedy_metrics.get('win_rate', float('nan')):.3f} "
+                    f"hp={greedy_metrics.get('mean_hp_preserved', float('nan')):.3f} | "
+                    f"mcts win_rate={mcts_metrics.get('win_rate', float('nan')):.3f} "
+                    f"hp={mcts_metrics.get('mean_hp_preserved', float('nan')):.3f} | "
+                    f"teacher win_rate={teacher_metrics.get('win_rate', float('nan')):.3f} "
+                    f"hp={teacher_metrics.get('mean_hp_preserved', float('nan')):.3f}"
+                )
+                eval_payload = {"iteration": iteration, "greedy": greedy_metrics,
+                                "mcts": mcts_metrics, "teacher": teacher_metrics}
 
             # Non-overwritten snapshot so a later "are we better than we were
             # at iteration X" comparison is always possible — checkpoint_last
@@ -464,10 +595,7 @@ def run_self_play_training(
             snapshot_path = experiment_path / f"checkpoint_iter{iteration}_{run_name}.pt"
             save_checkpoint(snapshot_path, net, optimizer, iteration, config, net_config_dict, num_actions)
             with open(experiment_path / f"eval_iter{iteration}_{run_name}.json", "w") as f:
-                json.dump(
-                    {"iteration": iteration, "greedy": greedy_metrics, "mcts": mcts_metrics, "teacher": teacher_metrics},
-                    f, indent=2, default=str,
-                )
+                json.dump(eval_payload, f, indent=2, default=str)
 
         summary = {
             "run_name": run_name,

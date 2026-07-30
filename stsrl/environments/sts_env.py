@@ -167,7 +167,9 @@ class StsEnvironment(gymnasium.Env):
                 self.bc = sts.BattleContext()
                 self.bc.init(self.gc)
                 self.turn = -1
-        if self.gc.outcome != sts.GameOutcome.UNDECIDED:
+        if self.gc.outcome == sts.GameOutcome.PLAYER_LOSS:
+            reward = -1
+        elif self.gc.outcome != sts.GameOutcome.UNDECIDED:
             reward = self.gc.get_final_score() / 1000
         elif self.give_continuous_reward:
             reward += self.gc.get_final_score() / 1000
@@ -180,31 +182,57 @@ class StsEnvironment(gymnasium.Env):
 
 
 class StsSkipbattleEnvironment(StsEnvironment):
-    def set_battle_predictor(self, battle_predictor):
-        self._battle_predictor = battle_predictor
+    def __init__(self, config_json=None, ascension_level=0, battle_sims: int = 1000,
+                battle_resolver=None):
+        """``battle_sims`` is the C++ ``BattleAgent`` search budget per battle
+        action used to auto-resolve each combat when no ``battle_resolver`` is
+        given. The original hardcoded 1000 is far too slow to roll out many
+        full games for RL training of an out-of-combat policy; drop it (e.g.
+        100-300) to trade some battle strength for throughput. Keep it fixed
+        across compared runs so the environment difficulty is held constant.
 
-    def battle_predict(self, bc):
-        return self._battle_predictor.forward(StsEncodings.encode_battle(self.gc, bc))
+        ``battle_resolver``: optional object with
+        ``predict_value(gc, bc) -> float`` (called once, at battle start,
+        before any action is taken) and ``act(gc, bc) -> Action`` (called each
+        battle turn). When given, it replaces the C++ heuristic as the "battle
+        worker" — see ``stsrl.trainer.game_env_trainer.BattleNetResolver`` for
+        the trained-network implementation used by the Phase-B bootstrap. The
+        pre-battle value prediction is exposed via ``last_battle_value_pred``
+        for the caller to read as a dense reward signal.
+        """
+        super().__init__(config_json=config_json, ascension_level=ascension_level)
+        self.battle_sims = battle_sims
+        self.battle_resolver = battle_resolver
+        self.last_battle_value_pred: Optional[float] = None
 
     def reset(self, *, seed: Optional[int] = None, options: Optional[dict] = None):
-        observation, info = super(StsSkipbattleEnvironment, self).reset(seed, options)
+        self.last_battle_value_pred = None
+        observation, info = super(StsSkipbattleEnvironment, self).reset(seed=seed, options=options)
         return observation, info
 
     def step(self, action):
         out = super(StsSkipbattleEnvironment, self).step(action)
+        # Only non-None for the specific step that just resolved a battle —
+        # cleared here so a caller reading it after a later, battle-free step
+        # can't mistake a stale prediction for this step's outcome.
+        self.last_battle_value_pred = None
         if self.is_battle():
             bc = sts.BattleContext()
             bc.init(self.gc)
-            # hp_lost = self.battle_predict(bc)
-            while bc.outcome == sts.BattleOutcome.UNDECIDED:
-                searcher = sts.BattleAgent(bc)
-                searcher.search(1000)
-                if len(searcher.best_action_sequence) > 0:
-                    bc.execute(searcher.best_action_sequence[0])
-                else:
-                    bc.execute(bc.get_available_actions()[0])
+            if self.battle_resolver is not None:
+                self.last_battle_value_pred = self.battle_resolver.predict_value(self.gc, bc)
+                while bc.outcome == sts.BattleOutcome.UNDECIDED:
+                    bc.execute(self.battle_resolver.act(self.gc, bc))
+            else:
+                self.last_battle_value_pred = None
+                while bc.outcome == sts.BattleOutcome.UNDECIDED:
+                    searcher = sts.BattleAgent(bc)
+                    searcher.search(self.battle_sims)
+                    if len(searcher.best_action_sequence) > 0:
+                        bc.execute(searcher.best_action_sequence[0])
+                    else:
+                        bc.execute(bc.get_available_actions()[0])
             bc.exit_battle(self.gc)
-            # self.gc.cur_hp -= hp_lost
             if self.gc.outcome != sts.GameOutcome.UNDECIDED:
                 reward = self.gc.get_final_score() / 1000
             else:

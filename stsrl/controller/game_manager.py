@@ -191,7 +191,27 @@ class GameCoordinator(Coordinator):
             self.last_error = communication_state.get("error", None)
             self.game_is_ready = communication_state.get("ready_for_command")
             if self.last_error is None:
-                self.in_game = communication_state.get("in_game")
+                was_in_game = self.in_game
+                reported_in_game = communication_state.get("in_game")
+                if not reported_in_game and was_in_game:
+                    # CommunicationMod can transiently report in_game=false for a single message
+                    # right at a screen transition (e.g. boss defeat -> reward screen), even though
+                    # the run is still ongoing. Don't trust a lone false reading; block for one more
+                    # message and only treat the run as over if that confirms it.
+                    logger.warning(f"Mod reported in_game=false while a run was active; "
+                                    f"re-polling to confirm before ending the session. raw message: {message}")
+                    confirm_message = self.get_next_raw_message(block=True)
+                    confirm_state = json.loads(confirm_message)
+                    if confirm_state.get("error") is None and confirm_state.get("in_game"):
+                        logger.warning("Confirmed false alarm: mod reports in_game=true again, continuing session.")
+                        communication_state = confirm_state
+                        self.last_error = confirm_state.get("error", None)
+                        self.game_is_ready = confirm_state.get("ready_for_command")
+                        reported_in_game = True
+                    else:
+                        logger.warning(f"Confirmed in_game=false; ending session. raw message: {confirm_message}")
+                        reported_in_game = False
+                self.in_game = reported_in_game
                 if self.in_game:
                     self.last_game_state = GameManager.from_json(communication_state.get("game_state"), communication_state.get("available_commands"))
             if perform_callbacks:

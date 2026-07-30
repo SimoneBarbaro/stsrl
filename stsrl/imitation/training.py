@@ -273,9 +273,23 @@ def run_training(
 
 def load_trained_network(checkpoint_path: Path, device: str = "cpu") -> BattlePolicyValueNetwork:
     """Rebuild a `BattlePolicyValueNetwork` from a saved checkpoint (config +
-    weights), for use in evaluation or as an MCTS warm-start."""
+    weights), for use in evaluation or as an MCTS warm-start.
+
+    Handles both checkpoint formats this project produces: BC checkpoints
+    (`run_training`) store the net hyperparameters under ``"config"``; self-play
+    checkpoints (`self_play_trainer`) store them under ``"net_config"``. Both
+    are the same `TrainingConfig` fields — accepting either lets a self-play
+    checkpoint (e.g. run1's) load through the same path as a BC one, which it
+    could not before.
+    """
     ckpt = load_checkpoint(checkpoint_path, device)
-    config = TrainingConfig(**ckpt["config"])
+    config_dict = ckpt.get("config") or ckpt.get("net_config")
+    if config_dict is None:
+        raise KeyError(
+            f"Checkpoint {checkpoint_path} has neither 'config' nor 'net_config'; "
+            f"keys present: {sorted(ckpt.keys())}"
+        )
+    config = TrainingConfig(**config_dict)
     net = build_network(config, num_actions=ckpt["num_actions"], device=device)
     net.load_state_dict(ckpt["model_state_dict"])
     return net
