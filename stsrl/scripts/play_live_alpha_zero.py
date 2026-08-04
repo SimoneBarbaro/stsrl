@@ -67,6 +67,17 @@ if __name__ == "__main__":
                              "proportional to visit counts instead.")
     parser.add_argument("--no-batched-search", action="store_true")
     parser.add_argument("--mcts-batch-size", type=int, default=32)
+    parser.add_argument("--hp-leaf-weight", type=float, default=0.0,
+                        help="Deploy-time HP-aware leaf-value blend (0=off). Should match the "
+                             "value validated via stratified_battle_eval / used during self-play "
+                             "collection for this checkpoint, or live play won't reproduce those "
+                             "measured win/HP numbers.")
+    parser.add_argument("--leaf-rollout-sims", type=int, default=0,
+                        help="cpp rollout budget to resolve non-terminal leaves before scoring "
+                             "(0=off). Should match training/eval settings for this checkpoint.")
+    parser.add_argument("--forced-playout-c", type=float, default=0.0,
+                        help="Forced playouts + policy-target pruning at the search root (Wu 2019 "
+                             "SS3.3; 0=off). Should match training/eval settings for this checkpoint.")
     parser.add_argument("--device", type=str, default="cpu")
     parser.add_argument("--num-games", type=int, default=0,
                         help="Number of games to play in a row before stopping. Default 0 = loop "
@@ -88,6 +99,9 @@ if __name__ == "__main__":
         use_batched_search=not args.no_batched_search,
         mcts_batch_size=args.mcts_batch_size,
         manual_out_of_combat=args.manual_out_of_combat,
+        hp_leaf_weight=args.hp_leaf_weight,
+        leaf_rollout_sims=args.leaf_rollout_sims,
+        forced_playout_c=args.forced_playout_c,
     )
 
     coordinator = GameCoordinator()

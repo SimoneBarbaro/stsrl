@@ -33,7 +33,10 @@ class AlphaZeroMCTSAgent(BaseAgent):
                  temperature: float = 0.0,
                  use_batched_search: bool = True,
                  mcts_batch_size: int = 32,
-                 manual_out_of_combat: bool = False):
+                 manual_out_of_combat: bool = False,
+                 hp_leaf_weight: float = 0.0,
+                 leaf_rollout_sims: int = 0,
+                 forced_playout_c: float = 0.0):
         """
         Args:
             network: Trained BattlePolicyValueNetwork (BC or self-play checkpoint).
@@ -51,6 +54,17 @@ class AlphaZeroMCTSAgent(BaseAgent):
                 plain "state" command, which only requests a state refresh and
                 performs no game input — the mod keeps waiting rather than acting,
                 so you can play those screens manually. Only battles are automated.
+            hp_leaf_weight: Deploy-time HP-aware leaf-value blend (see
+                MCTSConfig.hp_leaf_weight) — must match training/eval settings
+                to reproduce the boss-tier win/HP numbers measured via
+                stratified_battle_eval, since it wasn't previously threaded
+                through to live play.
+            leaf_rollout_sims: cpp rollout budget to resolve non-terminal leaves
+                before scoring (see MCTSConfig.leaf_rollout_sims); same
+                match-training-settings rationale as hp_leaf_weight.
+            forced_playout_c: Forced playouts + policy-target pruning at the
+                search root (Wu 2019 SS3.3; see MCTSConfig.forced_playout_c);
+                same match-training-settings rationale as hp_leaf_weight.
         """
         super().__init__()
 
@@ -61,7 +75,11 @@ class AlphaZeroMCTSAgent(BaseAgent):
         self.mcts_batch_size = mcts_batch_size
         self.manual_out_of_combat = manual_out_of_combat
 
-        self.mcts_config = MCTSConfig(num_simulations=num_simulations, c_puct=c_puct)
+        self.mcts_config = MCTSConfig(
+            num_simulations=num_simulations, c_puct=c_puct,
+            hp_leaf_weight=hp_leaf_weight, leaf_rollout_sims=leaf_rollout_sims,
+            forced_playout_c=forced_playout_c,
+        )
         self.mcts = AlphaZeroMCTS(network, self.mcts_config)
         self.root = None
         self.engine_still_executing = False
@@ -69,7 +87,9 @@ class AlphaZeroMCTSAgent(BaseAgent):
         logger.info(
             f"Initialized AlphaZeroMCTSAgent: sims={num_simulations}, "
             f"c_puct={c_puct}, temperature={temperature}, "
-            f"manual_out_of_combat={manual_out_of_combat}"
+            f"manual_out_of_combat={manual_out_of_combat}, "
+            f"hp_leaf_weight={hp_leaf_weight}, leaf_rollout_sims={leaf_rollout_sims}, "
+            f"forced_playout_c={forced_playout_c}"
         )
 
     def _is_battle_decision_point(self) -> bool:

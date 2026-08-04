@@ -102,6 +102,9 @@ def main():
     ap.add_argument("--leaf-rollout-sims", type=int, default=0,
                     help="cpp rollout budget used to resolve non-terminal leaves toward a real "
                          "terminal state before scoring (0=score the raw leaf state directly).")
+    ap.add_argument("--forced-playout-c", type=float, default=0.0,
+                    help="Forced playouts + policy-target pruning at the search root (Wu 2019 "
+                         "SS3.3; 0=off). See MCTSConfig.forced_playout_c.")
     ap.add_argument("--policies", nargs="*", default=["cpp_base", "net_greedy", "net_mcts"])
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default=None)
@@ -122,7 +125,8 @@ def main():
         "net_greedy": lambda: make_network_policy(net, deterministic=True),
         "net_mcts": lambda: make_mcts_policy(
             net, MCTSConfig(num_simulations=args.mcts_sims, hp_leaf_weight=args.hp_leaf_weight,
-                             leaf_rollout_sims=args.leaf_rollout_sims),
+                             leaf_rollout_sims=args.leaf_rollout_sims,
+                             forced_playout_c=args.forced_playout_c),
             batch_size=args.mcts_batch),
     }
 

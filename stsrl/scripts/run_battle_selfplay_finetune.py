@@ -107,6 +107,9 @@ def main():
     ap.add_argument("--leaf-rollout-sims", type=int, default=0,
                     help="cpp rollout budget to resolve non-terminal collection leaves toward a "
                          "real terminal before scoring (0=off, the prior default behavior).")
+    ap.add_argument("--forced-playout-c", type=float, default=0.0,
+                    help="Forced playouts + policy-target pruning at the search root during "
+                         "collection (Wu 2019 SS3.3; 0=off). See MCTSConfig.forced_playout_c.")
     ap.add_argument("--c-puct", type=float, default=1.25)
     ap.add_argument("--mcts-batch-size", type=int, default=32)
     ap.add_argument("--frac-boss", type=float, default=0.4)
@@ -140,6 +143,7 @@ def main():
         teacher_sims=args.teacher_sims,
         hp_leaf_weight=args.hp_leaf_weight,
         leaf_rollout_sims=args.leaf_rollout_sims,
+        forced_playout_c=args.forced_playout_c,
         mcts_batch_size=args.mcts_batch_size,
         eval_interval=args.eval_interval,
         eval_mcts_sims=args.eval_mcts_sims,

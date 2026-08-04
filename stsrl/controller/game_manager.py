@@ -142,7 +142,7 @@ class GameManager(Game):
 
     def find_real_target_idx(self, sts_action: sts.SearchAction):
         """sts_lightspeed removes dead monsters so target index is not aligned, here we recover true target index"""
-        # TODO slime boss may be bugged here, will need to check
+
         target_idx = 0
         alive_target_idx = sts_action.target_idx
         for i in range(len(self.monsters)):
@@ -162,6 +162,14 @@ class GameManager(Game):
             target_idx = GameManager.find_real_target_idx(self, sts_action)
             return PlayCardAction(card_index=sts_action.source_idx, target_index=target_idx)
         if sts_action.action_type == sts.SearchActionType.POTION:
+            # sts_lightspeed encodes a "discard" potion action with target_idx > 5 (see
+            # search::Action::isValidPotionAction / execute in Action.cpp) — most commonly
+            # produced for Fairy Potion, which cannot be manually drunk. Sending use=True for
+            # one of these gets rejected by CommunicationMod every time ("Selected potion cannot
+            # be used"), and since the potion is never actually removed, the same illegal action
+            # gets re-proposed on every subsequent decision.
+            if sts_action.target_idx > 5:
+                return PotionAction(use=False, potion_index=sts_action.source_idx)
             target_idx = GameManager.find_real_target_idx(self, sts_action)
             return PotionAction(use=True, potion_index=sts_action.source_idx, target_index=target_idx)
         if sts_action.action_type == sts.SearchActionType.SINGLE_CARD_SELECT:
@@ -190,6 +198,13 @@ class GameCoordinator(Coordinator):
             communication_state = json.loads(message)
             self.last_error = communication_state.get("error", None)
             self.game_is_ready = communication_state.get("ready_for_command")
+            if not getattr(self, "_logged_first_state", False):
+                self._logged_first_state = True
+                logger.info(
+                    f"First state message from mod on connect: in_game={communication_state.get('in_game')} "
+                    f"ready_for_command={self.game_is_ready} error={self.last_error} "
+                    f"screen_type={(communication_state.get('game_state') or {}).get('screen_type')}"
+                )
             if self.last_error is None:
                 was_in_game = self.in_game
                 reported_in_game = communication_state.get("in_game")

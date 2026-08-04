@@ -110,6 +110,14 @@ class SelfPlayConfig:
     # of needing the expensive rollout at every future inference.
     hp_leaf_weight: float = 0.0
     leaf_rollout_sims: int = 0
+    # Forced playouts + policy-target pruning at the search root (Wu 2019
+    # §3.3; see MCTSConfig.forced_playout_c). 0.0 = off. Wiring this into
+    # COLLECTION (not just eval) means the policy targets fed to training are
+    # themselves corrected for PUCT's visit-vs-Q mismatch, instead of relying
+    # on inference-time search alone to rediscover a systematically
+    # underrated-but-good action (e.g. an order-sensitive setup card) every
+    # single game.
+    forced_playout_c: float = 0.0
     # search_batched batches leaf network evaluations across simulations
     # (virtual loss) for a real speed win at self-play scale (see
     # alpha_zero_mcts.py's docstring); verified to preserve search quality
@@ -440,6 +448,7 @@ def run_self_play_training(
         k_pw=config.k_pw, alpha_pw=config.alpha_pw, temperature=config.temperature,
         seed=config.seed,
         hp_leaf_weight=config.hp_leaf_weight, leaf_rollout_sims=config.leaf_rollout_sims,
+        forced_playout_c=config.forced_playout_c,
     )
     buffer_path = experiment_path / f"replay_buffer_{run_name}.pt"
     replay_buffer = SelfPlayReplayBuffer(config.replay_buffer_size)

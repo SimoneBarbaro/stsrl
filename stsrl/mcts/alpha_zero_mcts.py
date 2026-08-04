@@ -109,6 +109,23 @@ class MCTSConfig:
     # Simulation budget for the leaf-resolving cpp rollout described above
     # (0 = score the raw leaf state directly, the now-known-bad static mode).
     leaf_rollout_sims: int = 0
+    # Forced playouts + policy target pruning (Wu 2019, "Accelerating
+    # Self-Play Learning in Go" §3.3), applied at the ROOT only (0 = off,
+    # original behavior). PUCT allocates visits by prior, so a child whose
+    # prior is slightly underrated relative to its true value can get
+    # starved of visits early in search; even once its backed-up Q pulls
+    # ahead of the current visit leader, it may not have accumulated enough
+    # visits to win argmax(visits) before the simulation budget runs out —
+    # the actual exploitation rule at temperature 0 (see
+    # `get_action_with_temperature`) picks by visits, not Q. Forced playouts
+    # guarantee every root child at least sqrt(forced_playout_c * P(a) * N)
+    # visits so its Q gets a fair chance to be measured; `Node._get_pruned_visits`
+    # then strips back any visits a child received via that floor but didn't
+    # earn by Q, so neither the final move choice nor the self-play policy
+    # training target imitates unjustified forced exploration. A child whose
+    # own Q ends up beating the leader's full utility is never pruned — that
+    # is a genuinely better move, not forced-exploration noise.
+    forced_playout_c: float = 0.0
 
 
 @dataclass
@@ -174,7 +191,16 @@ class Node:
         
         # Depth tracking
         self.depth = 0
-    
+
+        # PUCT constants for forced playouts / policy-target pruning (Wu 2019
+        # §3.3, see `MCTSConfig.forced_playout_c`). `forced_playout_c` is left
+        # at its default 0.0 (disabled) for every node except a search's root
+        # — see `AlphaZeroMCTS.search`/`search_batched` — since the root is
+        # the only node whose visit distribution ever becomes a final move
+        # choice or a self-play policy training target.
+        self.c_puct: float = 1.0
+        self.forced_playout_c: float = 0.0
+
     def __repr__(self):
         avg_val = (self.value_sum / self.visit_count) if self.visit_count > 0 else 0.0
         return (f"Node(id={self.node_id}, visits={self.visit_count}, "
@@ -200,32 +226,85 @@ class Node:
         """Update action-specific statistics."""
         self.action_visits[action] += 1
         self.action_value_sum[action] += value
+    def _get_pruned_visits(self) -> Dict[Any, int]:
+        """Policy-target pruning (Wu 2019, "Accelerating Self-Play Learning
+        in Go" §3.3) — corrects for forced playouts (see
+        `AlphaZeroMCTS._select_action_puct`) before this node's visit counts
+        are used for a final move choice or a self-play policy training
+        target. No-op (returns raw visits) when `self.forced_playout_c <= 0`
+        — the default for every node except a search root that opted in via
+        `MCTSConfig.forced_playout_c`.
+
+        For every child other than the current visit leader, find the
+        smallest visit count it could retain and still have a PUCT utility
+        (Q + exploration bonus) at or below the leader's utility. Visits
+        beyond that point could only have come from the forced-playout
+        floor, not from genuine uncertainty, so they're stripped. A child
+        whose raw Q alone already beats the leader's full utility is left
+        untouched: that's a genuinely better move the search found, not
+        forced-exploration noise, and it should be free to win outright.
+        """
+        if self.forced_playout_c <= 0 or len(self.children) <= 1:
+            return dict(self.action_visits)
+
+        total_visits = self.visit_count + 1e-8
+        keys = list(self.children.keys())
+        best_key = max(keys, key=lambda k: self.action_visits[k])
+        best_visits = self.action_visits[best_key]
+        best_q = self.get_q_value(best_key)
+        best_action_idx = StsEncodings.encode_battle_action(self.children[best_key].parent_action)
+        best_prior = (self.policy_prior[best_action_idx]
+                      if self.policy_prior is not None and best_action_idx < len(self.policy_prior) else 0.0)
+        leader_utility = best_q + self.c_puct * best_prior * math.sqrt(total_visits) / (1.0 + best_visits)
+
+        pruned = dict(self.action_visits)
+        for key in keys:
+            if key == best_key:
+                continue
+            n = self.action_visits[key]
+            if n == 0:
+                continue
+            q = self.get_q_value(key)
+            if q > leader_utility:
+                continue  # genuinely better move found, not forced-exploration noise
+            action_idx = StsEncodings.encode_battle_action(self.children[key].parent_action)
+            prior = (self.policy_prior[action_idx]
+                     if self.policy_prior is not None and action_idx < len(self.policy_prior) else 0.0)
+            margin = leader_utility - q
+            if margin <= 0:
+                continue
+            n_needed = max(0, math.ceil(self.c_puct * prior * math.sqrt(total_visits) / margin - 1.0))
+            pruned[key] = min(n, n_needed)
+        return pruned
+
     def get_best_action(self) -> Optional[Any]:
-        """Get action with highest visit count. `children`/`action_visits` are
-        keyed by `action.value` (see `AlphaZeroMCTS._select_action_puct`'s
+        """Get action with highest (pruned) visit count. `children`/`action_visits`
+        are keyed by `action.value` (see `AlphaZeroMCTS._select_action_puct`'s
         docstring); returns the real `SearchAction` via the winning child's
         `parent_action` so callers can execute it directly."""
         if not self.children:
             return None
-        best_key = max(self.children.keys(), key=lambda k: self.action_visits[k])
+        visits = self._get_pruned_visits()
+        best_key = max(self.children.keys(), key=lambda k: visits[k])
         return self.children[best_key].parent_action
 
     def get_action_with_temperature(self, temperature: float) -> Optional[Any]:
-        """Sample action proportional to visits with temperature."""
+        """Sample action proportional to (pruned) visits with temperature."""
         if not self.children:
             return None
 
-        visits = np.array([self.action_visits[k] for k in self.children.keys()])
+        pruned = self._get_pruned_visits()
+        key_list = list(self.children.keys())
+        visits = np.array([pruned[k] for k in key_list], dtype=np.float64)
 
         if temperature == 0:
-            best_key = max(self.children.keys(), key=lambda k: self.action_visits[k])
+            best_key = max(key_list, key=lambda k: pruned[k])
             return self.children[best_key].parent_action
 
         # Apply temperature
         visits = visits ** (1.0 / temperature)
         visits = visits / (visits.sum() + 1e-8)
 
-        key_list = list(self.children.keys())
         idx = np.random.choice(len(key_list), p=visits)
         return self.children[key_list[idx]].parent_action
 
@@ -312,6 +391,11 @@ class AlphaZeroMCTS:
         self.root_state = sts.BattleContext(battle_context)
         self.root = Node(is_chance=False)
         self.root.depth = 0
+        # Forced playouts / policy-target pruning (Wu 2019 §3.3) are scoped
+        # to the root by only ever setting these on the root node — see
+        # `MCTSConfig.forced_playout_c` and `Node._get_pruned_visits`.
+        self.root.c_puct = self.config.c_puct
+        self.root.forced_playout_c = self.config.forced_playout_c
 
         if self._is_terminal(self.root_state):
             logger.debug("Root state is terminal, returning immediate evaluation")
@@ -383,6 +467,11 @@ class AlphaZeroMCTS:
         self.root_state = sts.BattleContext(battle_context)
         self.root = Node(is_chance=False)
         self.root.depth = 0
+        # Forced playouts / policy-target pruning (Wu 2019 §3.3) are scoped
+        # to the root by only ever setting these on the root node — see
+        # `MCTSConfig.forced_playout_c` and `Node._get_pruned_visits`.
+        self.root.c_puct = self.config.c_puct
+        self.root.forced_playout_c = self.config.forced_playout_c
 
         if self._is_terminal(self.root_state):
             return self._get_policy_vector(self.root), self.root
@@ -706,10 +795,31 @@ class AlphaZeroMCTS:
 
         legal_actions = state.get_available_actions()
 
+        total_visits = node.visit_count + 1e-8
+
+        # Forced playouts (Wu 2019 §3.3). `node.forced_playout_c` is nonzero
+        # only on a search's root (see `search`/`search_batched`), scoping
+        # this to the one node whose visit distribution becomes a final move
+        # choice or self-play policy target. Guarantee every expanded child
+        # at least sqrt(forced_playout_c * P(a) * N) visits before falling
+        # back to plain PUCT argmax below, so a child whose prior is
+        # slightly underrated doesn't get starved of visits before its Q can
+        # be fairly measured against its siblings. `Node._get_pruned_visits`
+        # strips back any visits a child received via this floor but didn't
+        # earn by Q when the search's result is actually read.
+        if node.forced_playout_c > 0:
+            for action in legal_actions:
+                key = action.value
+                if key not in node.children:
+                    continue
+                action_idx = StsEncodings.encode_battle_action(action)
+                prior = node.policy_prior[action_idx] if action_idx < len(node.policy_prior) else 0.0
+                forced_min = math.sqrt(node.forced_playout_c * prior * total_visits)
+                if node.action_visits[key] < forced_min:
+                    return action
+
         best_score = -float('inf')
         best_action = None
-
-        total_visits = node.visit_count + 1e-8
 
         for action in legal_actions:
             key = action.value
@@ -821,9 +931,12 @@ class AlphaZeroMCTS:
         if node.visit_count == 0:
             return policy
 
-        total_visits = node.visit_count
+        visits_map = node._get_pruned_visits()
+        total_visits = sum(visits_map.values())
+        if total_visits <= 0:
+            return policy
 
-        for action_key, visits in node.action_visits.items():
+        for action_key, visits in visits_map.items():
             child = node.children.get(action_key)
             if child is None or child.parent_action is None:
                 continue
@@ -862,32 +975,32 @@ class AlphaZeroMCTS:
             self.root = None
 
     def get_best_action(self) -> Optional[Any]:
-        """Get the action with highest visit count (greedy). Returns the real
-        `SearchAction` object (via the winning child's `parent_action`), not
-        the internal `action.value` key, so callers can execute it directly."""
+        """Get the action with highest (pruned) visit count (greedy). Returns
+        the real `SearchAction` object (via the winning child's
+        `parent_action`), not the internal `action.value` key, so callers
+        can execute it directly. Delegates to `Node.get_best_action`, which
+        applies policy-target pruning (see `MCTSConfig.forced_playout_c`)."""
         if not self.root or not self.root.children:
             return None
-
-        best_key = max(self.root.children.keys(),
-                       key=lambda k: self.root.action_visits[k])
-        return self.root.children[best_key].parent_action
+        return self.root.get_best_action()
 
     def get_action_with_temperature(self, temperature: float = 1.0) -> Optional[Any]:
-        """Sample action proportional to visits with temperature. Returns a
-        real `SearchAction` object (see `get_best_action`)."""
+        """Sample action proportional to (pruned) visits with temperature.
+        Returns a real `SearchAction` object (see `get_best_action`)."""
         if not self.root or not self.root.children:
             return None
 
-        visits = np.array([self.root.action_visits[k] for k in self.root.children.keys()])
+        pruned = self.root._get_pruned_visits()
+        key_list = list(self.root.children.keys())
+        visits = np.array([pruned[k] for k in key_list], dtype=np.float64)
 
         if temperature == 0:
-            best_key = max(self.root.children.keys(), key=lambda k: self.root.action_visits[k])
+            best_key = max(key_list, key=lambda k: pruned[k])
             return self.root.children[best_key].parent_action
 
         # Apply temperature
         visits = visits ** (1.0 / temperature)
         visits = visits / (visits.sum() + 1e-8)
 
-        key_list = list(self.root.children.keys())
         idx = self.rand_gen.choices(range(len(key_list)), weights=visits, k=1)[0]
         return self.root.children[key_list[idx]].parent_action
