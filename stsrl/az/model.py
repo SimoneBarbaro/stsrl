@@ -17,8 +17,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from stsrl.az.schema import Schema
 from stsrl.az.utility import utility
@@ -192,7 +192,8 @@ class LossWeights:
     hp_floor: float = 1.0
 
 
-def az_loss(model: StsAzNet, batch: dict, targets: dict, w: LossWeights = LossWeights()) -> tuple[torch.Tensor, dict]:
+def az_loss(model: StsAzNet, batch: dict, targets: dict, w: LossWeights = LossWeights(),
+            return_outputs: bool = False):
     """Training loss.
 
     targets:
@@ -224,4 +225,4 @@ def az_loss(model: StsAzNet, batch: dict, targets: dict, w: LossWeights = LossWe
         "loss/total": total.detach(), "loss/policy": l_pol.detach(), "loss/soft_policy": l_soft.detach(),
         "loss/outcome": l_out.detach(), "loss/hp_now": l_hp_now.detach(), "loss/hp_floor": l_hp_floor.detach(),
     }
-    return total, metrics
+    return (total, metrics, out) if return_outputs else (total, metrics)

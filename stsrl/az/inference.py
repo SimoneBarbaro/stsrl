@@ -40,6 +40,12 @@ class InferenceServer:
         with self._lock:
             self.model.load_state_dict(state_dict)
 
+    def replace_model(self, model: StsAzNet) -> None:
+        """Swap in a model of a different size (model-size upgrade) between batches."""
+        prepared = self._prepare(model)
+        with self._lock:
+            self.model = prepared
+
     def set_utility_mode(self, mode: str) -> None:
         self.utility_mode = mode
         from stsrl import slaythespire as sts
