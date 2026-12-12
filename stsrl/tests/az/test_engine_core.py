@@ -21,6 +21,17 @@ def test_cpp_engine_core():
     assert proc.returncode == 0, "C++ az-tests failed:\n" + "\n".join(failures) + "\n" + proc.stdout[-2000:]
 
 
+FUZZ = REPO / "sts_lightspeed" / "build" / "az-fuzz.exe"
+
+
+@pytest.mark.skipif(not FUZZ.exists(), reason="az-fuzz not built")
+def test_cpp_search_transition_fuzz():
+    """Random states + determinize + random canonical actions + forced steps: never an invalid action,
+    never a battle left waiting for input after it was already decided."""
+    proc = subprocess.run([str(FUZZ), "5000"], capture_output=True, text=True, timeout=900)
+    assert proc.returncode == 0, proc.stdout[-3000:]
+
+
 def test_python_bindings_run_state_and_determinize():
     sts = pytest.importorskip("stsrl.slaythespire")
     az = sts.az
