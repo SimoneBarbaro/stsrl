@@ -143,16 +143,13 @@ class GameManager(Game):
     def find_real_target_idx(self, sts_action: sts.SearchAction):
         """sts_lightspeed removes dead monsters so target index is not aligned, here we recover true target index"""
 
-        target_idx = 0
-        alive_target_idx = sts_action.target_idx
+        alive = -1
         for i in range(len(self.monsters)):
-            if self.monsters[i].is_gone:
-                target_idx += 1
-            else:
-                alive_target_idx -= 1
-                if alive_target_idx < 0:
-                    break
-        return target_idx
+            if not self.monsters[i].is_gone:
+                alive += 1
+                if alive == sts_action.target_idx:
+                    return i
+        return 0
 
     def get_comm_action_from_sts_action(self, sts_action: sts.SearchAction) -> Action:
         """Convert an action from sts_ligthspeed SearchAction to spirecomm Action"""
@@ -175,7 +172,7 @@ class GameManager(Game):
         if sts_action.action_type == sts.SearchActionType.SINGLE_CARD_SELECT:
             return ChooseAction(choice_index=sts_action.source_idx)
         if sts_action.action_type == sts.SearchActionType.MULTI_CARD_SELECT:
-            OptionalCardSelectConfirmAction()
+            return OptionalCardSelectConfirmAction()
         raise NotImplementedError(f"We got unexpected action: {sts_action.print_desc()} for combat state {self.bc}")
 
 

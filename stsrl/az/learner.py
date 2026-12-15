@@ -190,6 +190,7 @@ class Learner:
         self.size_start_step = 0
         self.plateau = PlateauTracker()
         self.last_upgrade_games = 0
+        self.last_advance_games = 0
         self.h1_flat = False
         self._ema = {"student": None, "teacher": None}
         rc = sts.az.ReplayConfig()
@@ -237,7 +238,8 @@ class Learner:
             "teacher": self.teacher.state_dict() if self.teacher is not None else None,
             "teacher_size": self.teacher_size, "pretrain_left": self.pretrain_left, "kick_steps": self.kick_steps,
             "size_start_step": self.size_start_step, "plateau": self.plateau.state(),
-            "last_upgrade_games": self.last_upgrade_games, "ema": self._ema,
+            "last_upgrade_games": self.last_upgrade_games,
+            "last_advance_games": self.last_advance_games, "ema": self._ema,
             "step": self.step, "samples_trained": self.samples_trained,
             "positions_ingested": self.positions_ingested, "games_ingested": self.games_ingested,
             "cursor": list(self.tailer.cursor), "shard_positions": self.shard_positions,
@@ -276,6 +278,7 @@ class Learner:
         self.size_start_step = st.get("size_start_step", 0)
         self.plateau.load(st.get("plateau", []))
         self.last_upgrade_games = st.get("last_upgrade_games", 0)
+        self.last_advance_games = st.get("last_advance_games", 0)
         self._ema = st.get("ema", self._ema)
         self.step, self.samples_trained = st["step"], st["samples_trained"]
         self.positions_ingested, self.games_ingested = st["positions_ingested"], st["games_ingested"]
@@ -283,6 +286,10 @@ class Learner:
         self.shard_positions = {int(k): v for k, v in st["shard_positions"].items()}
         self.stats.load(st["stats"])
         self.curriculum.frontier = st["frontier"]
+        if self.cfg.min_frontier > self.curriculum.frontier:
+            log(f"curriculum: frontier raised by config from A{self.curriculum.frontier} to A{self.cfg.min_frontier}")
+            self.curriculum.frontier = self.cfg.min_frontier
+            self.last_advance_games = self.games_ingested
         torch.set_rng_state(st["torch_rng"].cpu())
         log(f"resumed from {files[-1].name}: step {self.step}, {self.games_ingested} games, cursor {st['cursor']}")
         return True
@@ -359,6 +366,7 @@ class Learner:
         self.buffer.set_capacity(self.capacity())
         if self.curriculum.update(self.stats):
             log(f"curriculum: frontier advanced to A{self.curriculum.frontier}")
+            self.last_advance_games = self.games_ingested   # the win rate drops by design: restart the plateau window
             self.write_curriculum()
         self.check_upgrade()
         return added
@@ -373,7 +381,8 @@ class Learner:
         if self.teacher is not None or self.size_idx >= len(self.cfg.size_schedule) - 1:
             return
         verdict = self.plateau.check(self.games_ingested, self.cfg.plateau_games, self.cfg.plateau_win_delta,
-                                     self.cfg.plateau_floor_delta, self.last_upgrade_games)
+                                     self.cfg.plateau_floor_delta,
+                                     max(self.last_upgrade_games, self.last_advance_games))
         if verdict == "upgrade":
             self.start_upgrade()
         elif verdict == "h1_flat" and not self.h1_flat:

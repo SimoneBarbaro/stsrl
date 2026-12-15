@@ -74,7 +74,8 @@ def death_act(floor: int, won: bool) -> str:
 
 def play(model, schema: Schema, seeds: list[int], ascension: int, budget: int, utility_mode: str,
          threads: int, games_per_thread: int, max_batch: int, device: str, seed: int,
-         max_decisions: int, log_every: float = 30.0) -> list[bytes]:
+         max_decisions: int, log_every: float = 30.0,
+         c_scale: float = 0.1, q_range_floor: float = 0.03) -> list[bytes]:
     ec = sts.az.EngineConfig()
     ec.num_threads = threads
     ec.games_per_thread = games_per_thread
@@ -89,6 +90,8 @@ def play(model, schema: Schema, seeds: list[int], ascension: int, budget: int, u
     ec.seed = seed
     sc = ec.search
     sc.gumbel_scale = 0.0
+    sc.c_scale = c_scale
+    sc.q_range_floor = q_range_floor
     ec.search = sc
     engine = sts.az.Engine(ec)
     server = InferenceServer(engine, model, schema, device=device, max_batch=max_batch, utility_mode=utility_mode)
@@ -158,6 +161,9 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--max-decisions", type=int, default=20000)
     p.add_argument("--device", default=None)
     p.add_argument("--out", default=None, help="output directory (default <run>/eval)")
+    p.add_argument("--c-scale", type=float, default=0.1)
+    p.add_argument("--q-floor", type=float, default=0.03, help="minimum Q range used for normalisation")
+    p.add_argument("--tag", default="", help="suffix for output file names")
     p.add_argument("--allow-concurrent", action="store_true",
                    help="run even while the training processes are alive (they share the GPU/CPU)")
     args = p.parse_args(argv)
@@ -184,7 +190,7 @@ def main(argv: list[str] | None = None) -> None:
     gpt = args.games_per_thread or max(1, math.ceil(len(seeds) / args.threads))
     out_dir = Path(args.out) if args.out else run.root / "eval"
     out_dir.mkdir(parents=True, exist_ok=True)
-    tag = f"v{version}_A{args.ascension}"
+    tag = f"v{version}_A{args.ascension}{args.tag}"
     print(f"eval {wpath} (v{version}, model {size}, utility {utility_mode}): {len(seeds)} seeds "
           f"[{seeds[0]}..{seeds[-1]}], A{args.ascension}, budgets {args.budgets}", flush=True)
 
@@ -195,7 +201,8 @@ def main(argv: list[str] | None = None) -> None:
     for b in args.budgets:
         t0 = time.time()
         recs = play(model, schema, seeds, args.ascension, b, utility_mode, args.threads, gpt, args.max_batch,
-                    device, seed=0xE7A1 + b, max_decisions=args.max_decisions)
+                    device, seed=0xE7A1 + b, max_decisions=args.max_decisions,
+                    c_scale=args.c_scale, q_range_floor=args.q_floor)
         write_records(out_dir / f"{tag}_b{b}.azr", recs, version)
         summary, per_seed = summarize(recs, args.max_decisions)
         summary["seconds"] = time.time() - t0

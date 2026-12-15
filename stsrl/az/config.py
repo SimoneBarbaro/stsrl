@@ -76,6 +76,7 @@ class RunConfig:
     advance_win_rate: float = 0.60
     advance_window: int = 5000
     frontier_share: float = 0.70
+    min_frontier: int = 0                 # raise the frontier to at least this on resume (manual advance)
 
     extra: dict = field(default_factory=dict)
 
